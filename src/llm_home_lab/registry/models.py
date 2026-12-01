@@ -10,12 +10,16 @@ class ModelLimits:
     max_concurrent_requests: int | None = None
     context_window: int | None = None
 
-    def to_dict(self) -> dict[str, int]:
-        result: dict[str, int] = {}
+    autoload: bool = False
+
+    def to_dict(self) -> dict[str, int | bool]:
+        result: dict[str, int | bool] = {}
         if self.max_concurrent_requests is not None:
             result["max_concurrent_requests"] = self.max_concurrent_requests
         if self.context_window is not None:
             result["context_window"] = self.context_window
+        if self.autoload:
+            result["autoload"] = True
         return result
 
 
@@ -59,6 +63,7 @@ class HostInfo:
     last_seen: datetime
     registration_id: object = field(default_factory=object, repr=False, compare=False)
     in_flight_by_model: dict[str, int] = field(default_factory=dict)
+    router_inventory_epoch: object = field(default_factory=object, repr=False, compare=False)
 
     def _resolved_model_limits(self, model: str | None = None) -> ModelLimits | None:
         limits = self.capabilities.model_limits

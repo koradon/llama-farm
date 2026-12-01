@@ -89,6 +89,7 @@ class ModelLoadingError(Exception):
 class ModelLimitsPayload(BaseModel):
     max_concurrent_requests: int | None = Field(default=None, gt=0)
     context_window: int | None = Field(default=None, gt=0)
+    autoload: bool = False
 
 
 class NodeRegistrationRequest(BaseModel):
@@ -155,6 +156,7 @@ def _to_model_limits(
         model: ModelLimits(
             max_concurrent_requests=entry.max_concurrent_requests,
             context_window=entry.context_window,
+            autoload=entry.autoload,
         )
         for model, entry in raw.items()
     }
@@ -162,7 +164,7 @@ def _to_model_limits(
 
 def _serialize_model_limits(
     limits: dict[str, ModelLimits] | None,
-) -> dict[str, dict[str, int]] | None:
+) -> dict[str, dict[str, int | bool]] | None:
     if limits is None:
         return None
     return {model: entry.to_dict() for model, entry in limits.items()}
@@ -364,14 +366,48 @@ def create_app(
 
         return current_usage + requested_size <= budget
 
+    def _router_autoload_models(host: HostInfo) -> set[str]:
+        caps = host.capabilities
+        if (
+            caps.swap_mode != "router"
+            or caps.allowed_models is not None
+            or caps.memory_budget_gb is not None
+        ):
+            return set()
+        return {model for model, limits in (caps.model_limits or {}).items() if limits.autoload}
+
+    def _reserve_model_slot(host: HostInfo, model: str) -> None:
+        if model in _router_autoload_models(host) and model not in host.in_flight_by_model:
+            host.router_inventory_epoch = object()
+        registry.acquire_slot_for_model(host.host_id, model=model)
+
+    def _release_model_slot(host: HostInfo, model: str) -> None:
+        try:
+            current = registry.get(host.host_id)
+        except HostNotRegisteredError:
+            return
+        if current.registration_id is not host.registration_id:
+            return
+        if current.in_flight_by_model.get(model) == 1 and (
+            model in _router_autoload_models(host) or model in _router_autoload_models(current)
+        ):
+            current.router_inventory_epoch = object()
+        registry.release_owned_slot(host.host_id, host.registration_id, model=model)
+
     async def _model_capable_hosts(
         model: str,
         hosts: Sequence[HostInfo] | None = None,
         *,
         require_known: bool = False,
+        observations: dict[str, object] | None = None,
     ) -> tuple[list[HostInfo], bool]:
+        observed = {} if observations is None else observations
+
         async def discover(host: HostInfo) -> tuple[HostInfo | None, bool]:
+            epoch = host.router_inventory_epoch
+            conflicting_work = _router_has_conflicting_work(host, model)
             loaded = None
+            known_unloaded = False
             if host.capabilities.allowed_models is None:
                 backend = _backend_for(host.host_id, host.capabilities)
                 list_states = (
@@ -389,20 +425,26 @@ def create_app(
                         else:
                             states = await list_states(raise_on_timeout=True)
                     except (TimeoutError, BackendTimeoutError):
-                        _sync_router_models(host, None)
+                        if not conflicting_work and host.router_inventory_epoch is epoch:
+                            _sync_router_models(host, None)
                         if require_known:
                             health_logger.warning(
                                 "Model inventory timed out for host %s", host.host_id
                             )
                             return None, False
                     else:
-                        _sync_router_models(host, states)
+                        if not conflicting_work and host.router_inventory_epoch is epoch:
+                            _sync_router_models(host, states)
                         if states is not None:
                             loaded = [
                                 entry.id
                                 for entry in states
                                 if not entry.failed and entry.state in ("loaded", "sleeping")
                             ]
+                            known_unloaded = any(
+                                entry.id == model and entry.state == "unloaded" and not entry.failed
+                                for entry in states
+                            )
                 else:
                     list_models = getattr(backend, "list_models", None)
                     if list_models is not None:
@@ -430,8 +472,17 @@ def create_app(
                 host.capabilities.base_url,
             ) or host.capabilities.allowed_models is not None:
                 return await discover(current)
+            autoload_models = _router_autoload_models(current)
+            if autoload_models and current is not host:
+                return await discover(current)
+            if autoload_models:
+                observed[host.host_id] = (
+                    object() if conflicting_work and observations is not None else epoch
+                )
             if loaded is None:
-                return (None if require_known else current), False
+                return (None if require_known or autoload_models else current), False
+            if known_unloaded and model in autoload_models:
+                return current, False
             if model in loaded or _fits_in_budget(current, model, loaded):
                 return current, False
             return None, current.capabilities.memory_budget_gb is not None
@@ -445,9 +496,17 @@ def create_app(
         try:
             done, _ = await asyncio.wait(tasks)
             results = [task.result() for task in done]
-            return [host for host, _ in results if host is not None], any(
-                blocked for _, blocked in results
-            )
+            matching = [
+                host
+                for host, _ in results
+                if host is not None
+                and (
+                    observations is not None
+                    or observed.get(host.host_id, host.router_inventory_epoch)
+                    is host.router_inventory_epoch
+                )
+            ]
+            return matching, any(blocked for _, blocked in results)
         finally:
             for task in tasks:
                 if not task.done():
@@ -462,6 +521,28 @@ def create_app(
     def _node_health(host_id: str) -> dict[str, int]:
         return {"recent_failures": health_monitor.failure_count(host_id)}
 
+    def _router_has_conflicting_work(host: HostInfo, model: str) -> bool:
+        autoload_models = _router_autoload_models(host)
+        return host.in_flight > host.in_flight_by_model.get(model, 0) and (
+            model in autoload_models
+            or any(active in autoload_models for active in host.in_flight_by_model)
+        )
+
+    def _other_autoload_model_is_loading(host: HostInfo, model: str) -> bool:
+        autoload_models = _router_autoload_models(host)
+        return any(
+            entry.id != model
+            and entry.id in autoload_models
+            and entry.state == "loading"
+            and not entry.failed
+            for entry in router_models.get(host.host_id, ())
+        )
+
+    def _router_swap_blocks(host: HostInfo, model: str) -> bool:
+        return _router_has_conflicting_work(host, model) or _other_autoload_model_is_loading(
+            host, model
+        )
+
     def _eligible_candidates(
         hosts: list[HostInfo], at: datetime, model: str | None = None
     ) -> list[RoutingCandidate]:
@@ -472,6 +553,8 @@ def create_app(
             if not _host_model_may_admit(host, model, at):
                 continue
             if model is not None and _is_router_model_loading(host, model):
+                continue
+            if model is not None and _router_swap_blocks(host, model):
                 continue
             effective_max = host.effective_max_concurrent_requests(model)
             if host.in_flight >= effective_max:
@@ -517,6 +600,7 @@ def create_app(
         host: HostInfo,
         backend: ChatBackend,
         states: Sequence[RouterModelState],
+        epoch: object,
     ) -> None:
         if not callable(getattr(backend, "complete", None)):
             return
@@ -528,6 +612,7 @@ def create_app(
             if (
                 current is None
                 or current is not host
+                or current.router_inventory_epoch is not epoch
                 or current.capabilities.swap_mode != "router"
                 or backends_by_id.get(host.host_id) is not backend
             ):
@@ -544,7 +629,6 @@ def create_app(
                 continue
 
             trial_owned = False
-            acquired_registration_id: object | None = None
             reserved_host: HostInfo | None = None
             try:
                 if not health_monitor.claim_unhealthy_model_trial(
@@ -557,20 +641,19 @@ def create_app(
                 if (
                     live is None
                     or live is not current
+                    or _router_swap_blocks(live, entry.id)
                     or live.capabilities.swap_mode != "router"
                     or backends_by_id.get(host.host_id) is not backend
                     or lease_book.is_held(host.host_id, _lease_now())
                 ):
                     continue
                 try:
-                    registry.acquire_slot_for_model(host.host_id, model=entry.id)
+                    _reserve_model_slot(live, entry.id)
                 except KeyError:
                     continue
-                reserved = registry.get(host.host_id)
-                acquired_registration_id = reserved.registration_id
-                if reserved is not current:
+                reserved_host = registry.get(host.host_id)
+                if reserved_host is not current:
                     return
-                reserved_host = reserved
 
                 probe_request = ChatCompletionRequest(
                     model=entry.id,
@@ -614,10 +697,8 @@ def create_app(
                     )
                 trial_owned = False
             finally:
-                if acquired_registration_id is not None:
-                    registry.release_owned_slot(
-                        host.host_id, acquired_registration_id, model=entry.id
-                    )
+                if reserved_host is not None:
+                    _release_model_slot(reserved_host, entry.id)
                 if trial_owned:
                     health_monitor.release_model_trial(host.host_id, entry.id)
 
@@ -628,8 +709,14 @@ def create_app(
         health_monitor.record_probe(host.host_id, health.healthy, now)
         if host.capabilities.swap_mode == "router":
             list_states = getattr(backend, "list_model_states", None)
+            epoch = (
+                object()
+                if _router_autoload_models(host).intersection(host.in_flight_by_model)
+                else host.router_inventory_epoch
+            )
             states = await list_states() if list_states is not None else None
-            _sync_router_models(host, states)
+            if host.router_inventory_epoch is epoch:
+                _sync_router_models(host, states)
             slot_models: list[str] = []
             if states is not None:
                 slot_models = [entry.id for entry in states if entry.state == "loaded"]
@@ -649,7 +736,7 @@ def create_app(
                 and health_monitor.is_healthy(host.host_id, now)
                 and states is not None
             ):
-                await _probe_unhealthy_router_models(host, backend, states)
+                await _probe_unhealthy_router_models(host, backend, states, epoch)
         else:
             router_models.pop(host.host_id, None)
             router_models_available.discard(host.host_id)
@@ -1086,7 +1173,10 @@ def create_app(
         token = http_request.headers.get(LEASE_HEADER)
         pinned = lease_book.require(token, lease_now) if token else None
         probed_hosts = {host.host_id: host for host in registry.hosts()}
-        model_hosts, budget_blocked = await _model_capable_hosts(request.model)
+        observations: dict[str, object] = {}
+        model_hosts, budget_blocked = await _model_capable_hosts(
+            request.model, observations=observations
+        )
         lease_now = _lease_now()
         pinned = lease_book.require(token, lease_now) if token else None
         known_model_hosts = {host.host_id: host for host in model_hosts}
@@ -1136,23 +1226,33 @@ def create_app(
             for host in model_hosts
         )
 
-        def current_matching_hosts() -> list[HostInfo]:
+        def catalog_is_current(host: HostInfo) -> bool:
+            autoload_models = _router_autoload_models(host)
+            return (
+                not autoload_models or observations.get(host.host_id) is host.router_inventory_epoch
+            )
+
+        def lease_eligible_hosts() -> list[HostInfo]:
             at = _lease_now()
             live = lease_book.require(token, at) if token else None
             return [
                 host
                 for host in registry.hosts()
                 if (
-                    (
-                        request.model in host.capabilities.allowed_models
-                        if host.capabilities.allowed_models is not None
-                        else known_model_hosts.get(host.host_id) is host
-                    )
-                    and (
-                        host.host_id == live.host_id
-                        if live
-                        else not lease_book.is_held(host.host_id, at)
-                    )
+                    host.host_id == live.host_id
+                    if live
+                    else not lease_book.is_held(host.host_id, at)
+                )
+            ]
+
+        def current_matching_hosts() -> list[HostInfo]:
+            return [
+                host
+                for host in lease_eligible_hosts()
+                if (
+                    request.model in host.capabilities.allowed_models
+                    if host.capabilities.allowed_models is not None
+                    else known_model_hosts.get(host.host_id) is host and catalog_is_current(host)
                 )
             ]
 
@@ -1205,7 +1305,11 @@ def create_app(
                     for host_id, (probed_host, task) in list(discovery_tasks.items()):
                         if task.done():
                             refreshed_hosts, _ = task.result()
-                            probed_hosts[host_id] = probed_host
+                            if not refreshed_hosts and _router_autoload_models(probed_host):
+                                probed_hosts.pop(host_id, None)
+                            else:
+                                probed_hosts[host_id] = probed_host
+                            known_model_hosts.pop(host_id, None)
                             known_model_hosts.update(
                                 {host.host_id: host for host in refreshed_hosts}
                             )
@@ -1213,13 +1317,21 @@ def create_app(
                     for host in registry.hosts():
                         if (
                             host.capabilities.allowed_models is None
-                            and probed_hosts.get(host.host_id) is not host
+                            and (
+                                probed_hosts.get(host.host_id) is not host
+                                or not catalog_is_current(host)
+                                or _other_autoload_model_is_loading(host, request.model)
+                            )
                             and host.host_id not in discovery_tasks
+                            and not _router_has_conflicting_work(host, request.model)
                         ):
+                            known_model_hosts.pop(host.host_id, None)
                             discovery_tasks[host.host_id] = (
                                 host,
                                 asyncio.create_task(
-                                    _model_capable_hosts(request.model, hosts=[host])
+                                    _model_capable_hosts(
+                                        request.model, hosts=[host], observations=observations
+                                    )
                                 ),
                             )
                     candidates = current_candidates()
@@ -1238,9 +1350,7 @@ def create_app(
                         break
                 else:
                     timeout_now = _health_now()
-                    if _any_loading_router_host(
-                        current_matching_hosts(), request.model, timeout_now
-                    ):
+                    if _any_loading_router_host(lease_eligible_hosts(), request.model, timeout_now):
                         raise ModelLoadingError(
                             f"model {request.model!r} is currently loading; retry shortly"
                         )
@@ -1250,8 +1360,9 @@ def create_app(
                         "no host became available before the dispatch timeout"
                     )
                 decision = router.select_backend(request, candidates, session_id=request.session_id)
-                registry.acquire_slot_for_model(decision.backend_id, model=request.model)
                 reserved_host = registry.get(decision.backend_id)
+                _reserve_model_slot(reserved_host, request.model)
+                observations[decision.backend_id] = reserved_host.router_inventory_epoch
                 reserved_backend = backends_by_id[decision.backend_id]
             finally:
                 for _, task in discovery_tasks.values():
@@ -1263,9 +1374,7 @@ def create_app(
                     )
                 except BaseException:
                     if decision is not None and reserved_host is not None:
-                        registry.release_owned_slot(
-                            decision.backend_id, reserved_host.registration_id, model=request.model
-                        )
+                        _release_model_slot(reserved_host, request.model)
                     raise
             assert reserved_host is not None
             try:
@@ -1281,28 +1390,26 @@ def create_app(
                     or not health_monitor.is_healthy(decision.backend_id, revalidate_now)
                     or not _host_model_may_admit(current, request.model, revalidate_now)
                     or _is_router_model_loading(current, request.model)
+                    or not catalog_is_current(current)
+                    or _router_swap_blocks(current, request.model)
                     or (live is not None and live.host_id != decision.backend_id)
                     or (live is None and lease_book.is_held(decision.backend_id, at))
                 ):
                     raise NoAvailableBackendError("reserved host changed before dispatch")
             except BaseException:
-                registry.release_owned_slot(
-                    decision.backend_id, reserved_host.registration_id, model=request.model
-                )
+                _release_model_slot(reserved_host, request.model)
                 raise
         else:
             decision = router.select_backend(request, candidates, session_id=request.session_id)
-            registry.acquire_slot_for_model(decision.backend_id, model=request.model)
             reserved_host = registry.get(decision.backend_id)
+            _reserve_model_slot(reserved_host, request.model)
 
         backend = backends_by_id[decision.backend_id]
         is_router_host = reserved_host.capabilities.swap_mode == "router"
         if is_router_host and not health_monitor.claim_model_trial(
             decision.backend_id, request.model, _health_now()
         ):
-            registry.release_owned_slot(
-                decision.backend_id, reserved_host.registration_id, model=request.model
-            )
+            _release_model_slot(reserved_host, request.model)
             raise NoAvailableBackendError("no healthy backend available for model trial")
 
         if request.stream:
@@ -1317,9 +1424,7 @@ def create_app(
                     router_mode=is_router_host,
                     health_clock=health_clock,
                 ),
-                lambda: registry.release_owned_slot(
-                    decision.backend_id, reserved_host.registration_id, model=request.model
-                ),
+                lambda: _release_model_slot(reserved_host, request.model),
             )
             if is_router_host:
                 try:
@@ -1383,9 +1488,7 @@ def create_app(
                     )
                 raise
             finally:
-                registry.release_owned_slot(
-                    decision.backend_id, reserved_host.registration_id, model=request.model
-                )
+                _release_model_slot(reserved_host, request.model)
             backend_call_latency_ms = (time.perf_counter() - backend_call_start) * 1000
 
             if failover_in_play:

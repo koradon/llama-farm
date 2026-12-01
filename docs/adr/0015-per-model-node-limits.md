@@ -43,6 +43,15 @@ Resolution rules:
 
 For the node form's routing controls, see the [TUI operator dashboard spec](../specs/20260719-tui-operator-dashboard.md).
 
+### Router autoload
+
+An entry can opt in to on-demand loading with `autoload: true`. Missing or
+false markers leave the previous model eligibility rules in place. The
+gateway uses the marker only on router nodes with a null allowlist and no
+memory budget, and requires a healthy catalog entry before cold admission.
+Registration, PATCH, registry storage, and node readback carry the marker.
+The TUI preserves it when editing limits for the same model name.
+
 ## Consequences
 
 - Good, because flipping a single-model router node requires only `PATCH /v1/nodes/{host_id} {"allowed_models": ["<next-model>"]}` — dispatch gating, model-filtered `/v1/capacity`, `/v1/nodes`, and the TUI immediately reflect the new model's slot limit and context window.
