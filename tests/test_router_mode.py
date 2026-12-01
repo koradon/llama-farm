@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,6 +82,7 @@ class _FakeRouterServer:
         completion_finish_reason: str = "stop",
         completion_tokens: int = 1,
         on_completion: Callable[[dict[str, object]], None] | None = None,
+        autoload: bool = False,
     ) -> None:
         self.models = {k: dict(v) for k, v in models.items()}
         self.slots_by_model = dict(slots_by_model or {})
@@ -91,6 +93,7 @@ class _FakeRouterServer:
         self.completion_finish_reason = completion_finish_reason
         self.completion_tokens = completion_tokens
         self.on_completion = on_completion
+        self.autoload = autoload
         self.requests: list[tuple[str, str]] = []
         self.completion_payloads: list[dict[str, object]] = []
         self._lock = threading.Lock()
@@ -205,6 +208,11 @@ class _FakeRouterServer:
                     if status is not None and status.get("value") == "loading":
                         self._send_json(503, {"error": {"message": "Loading model"}})
                         return
+                    if outer.autoload and status == {"value": "unloaded"}:
+                        for entry in outer.models.values():
+                            if entry.get("value") == "loaded":
+                                entry["value"] = "unloaded"
+                        status["value"] = "loaded"
                     content = outer.completion_content
                     finish_reason = outer.completion_finish_reason
                     completion_tokens = outer.completion_tokens
@@ -793,6 +801,443 @@ def test_unrestricted_router_node_returns_503_model_loading_instead_of_400():
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "model_loading"
         assert int(response.headers["Retry-After"]) > 0
+
+
+def test_unrestricted_router_autoloads_configured_presets_and_swaps_back_after_lease():
+    curation = "gemma-4-e4b"
+    legacy_curation = "google/gemma-4-e4b"
+    helper = "gemma-4-26B-A4B-it"
+    translation = "Hy-MT2-30B-A3B"
+    euro = "EuroLLM-22B-Instruct-2512"
+    curation_limits = {"max_concurrent_requests": 8, "context_window": 131072, "autoload": True}
+    limits = {
+        curation: curation_limits,
+        legacy_curation: curation_limits,
+        helper: {"max_concurrent_requests": 1, "autoload": True},
+        translation: {"max_concurrent_requests": 4, "autoload": True},
+        euro: {"autoload": True},
+        "limited-only": {"max_concurrent_requests": 4},
+    }
+    with _FakeRouterServer(
+        models={
+            **{name: {"value": "unloaded"} for name in limits},
+            "cache-only": {"value": "unloaded"},
+            "failed": {"value": "unloaded", "failed": True},
+        },
+        autoload=True,
+    ) as router:
+        client = TestClient(_build_llamaserver_app(), headers=AUTH_HEADERS)
+        assert (
+            client.post(
+                "/v1/nodes/register",
+                json=_node_payload(
+                    "node-a",
+                    router.base_url,
+                    swap_mode="router",
+                    model_limits=limits | {"missing": curation_limits, "failed": curation_limits},
+                ),
+            ).status_code
+            == 200
+        )
+        client.get("/health/ready")
+
+        def chat(model: str, prefix: str = "", *, prompt: str = "hi") -> httpx.Response:
+            return client.post(
+                f"{prefix}/v1/chat/completions",
+                json={"model": model, "messages": [{"role": "user", "content": prompt}]},
+            )
+
+        for model in ("cache-only", "limited-only", "missing", "failed"):
+            assert chat(model).json()["error"]["code"] == "model_not_available"
+            assert client.get("/v1/capacity", params={"model": model}).json() == {
+                "total_max_concurrent_requests": 0
+            }
+
+        assert client.get("/v1/capacity", params={"model": curation}).json() == {
+            "total_max_concurrent_requests": 8
+        }
+        for model in (translation, euro, legacy_curation):
+            assert chat(model).status_code == 200
+            assert router.models[model]["value"] == "loaded"
+        assert chat(curation, prompt="x" * (4 * 131072)).status_code == 200
+        assert router.models[curation]["value"] == "loaded"
+
+        lease = client.post("/v1/node-leases", json={"holder": "test", "model": helper})
+        assert lease.status_code == 201
+        token = lease.json()["token"]
+        assert chat(curation).status_code == 503
+        assert chat(helper, f"/lease/{token}").status_code == 200
+        assert router.models[helper]["value"] == "loaded"
+        assert router.models[curation]["value"] == "unloaded"
+
+        assert (
+            client.delete("/v1/node-leases", headers={"X-LLM-Node-Lease": token}).status_code == 200
+        )
+        assert chat(curation).status_code == 200
+        assert router.models[curation]["value"] == "loaded"
+        assert router.models[helper]["value"] == "unloaded"
+        assert [request["model"] for request in router.completion_payloads] == [
+            translation,
+            euro,
+            legacy_curation,
+            curation,
+            helper,
+            curation,
+        ]
+
+
+@pytest.mark.parametrize("cold_first", [False, True])
+def test_unrestricted_router_does_not_swap_a_preset_with_in_flight_work(cold_first: bool):
+    resident = "cache-only"
+    cold = "gemma-4-26B-A4B-it"
+    first, second = (cold, resident) if cold_first else (resident, cold)
+    started, finish = threading.Event(), threading.Event()
+
+    def hold_first(payload: dict[str, object]) -> None:
+        if payload["model"] == first:
+            started.set()
+            finish.wait(timeout=5)
+
+    with (
+        _FakeRouterServer(
+            models={
+                resident: {"value": "loaded"},
+                cold: {"value": "unloaded"},
+            },
+            autoload=True,
+            on_completion=hold_first,
+        ) as router,
+        TestClient(
+            _build_llamaserver_app(dispatch_wait_timeout=0.1), headers=AUTH_HEADERS
+        ) as client,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        client.post(
+            "/v1/nodes/register",
+            json=_node_payload(
+                "node-a",
+                router.base_url,
+                swap_mode="router",
+                model_limits={cold: {"max_concurrent_requests": 4, "autoload": True}},
+            ),
+        )
+        client.get("/health/ready")
+
+        def chat(model: str) -> httpx.Response:
+            return client.post(
+                "/v1/chat/completions",
+                json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            )
+
+        pending = executor.submit(chat, first)
+        try:
+            assert started.wait(timeout=5)
+            assert chat(second).status_code == 503
+            assert router.models[resident]["value"] == "loaded"
+            assert len(router.completion_payloads) == 1
+        finally:
+            finish.set()
+
+        assert pending.result(timeout=5).status_code == 200
+        assert chat(cold).status_code == 200
+        assert router.models[cold]["value"] == "loaded"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_router_blocks_competing_swap_after_loading_response_releases_slot(stream: bool):
+    loading = "gemma-4-e4b"
+    competing = "gemma-4-26B-A4B-it"
+
+    def start_loading(payload: dict[str, object]) -> None:
+        if payload["model"] == loading:
+            router.models[loading]["value"] = "loading"
+
+    with (
+        _FakeRouterServer(
+            models={name: {"value": "unloaded"} for name in (loading, competing)},
+            autoload=True,
+            on_completion=start_loading,
+        ) as router,
+        TestClient(
+            _build_llamaserver_app(dispatch_wait_timeout=0.1), headers=AUTH_HEADERS
+        ) as client,
+    ):
+        assert (
+            client.post(
+                "/v1/nodes/register",
+                json=_node_payload(
+                    "node-a",
+                    router.base_url,
+                    swap_mode="router",
+                    model_limits={name: {"autoload": True} for name in (loading, competing)},
+                ),
+            ).status_code
+            == 200
+        )
+
+        def chat(model: str) -> httpx.Response:
+            return client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream,
+                },
+            )
+
+        assert chat(loading).json()["error"]["code"] == "model_loading"
+        assert client.get("/v1/nodes").json()["nodes"][0]["in_flight"] == 0
+        assert chat(competing).status_code == 503
+        assert [request["model"] for request in router.completion_payloads] == [loading]
+
+        router.models[loading]["value"] = "loaded"
+        assert chat(competing).status_code == 200
+
+
+@pytest.mark.parametrize("first_refresh", ["loading_peer", "timeout", "loading_requested"])
+async def test_queued_swap_refreshes_catalog_after_conflicting_slot_releases(first_refresh: str):
+    loading, competing = "gemma-4-e4b", "gemma-4-26B-A4B-it"
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    loading_observed = asyncio.Event()
+    loading_refreshed = asyncio.Event()
+
+    class _LoadingBackend:
+        backend_id = "node-a"
+        state = "unloaded"
+
+        def __init__(self) -> None:
+            self.completions: list[str] = []
+            self.timed_out = False
+
+        async def check_health(self) -> BackendHealth:
+            return BackendHealth(healthy=True, detail="ok")
+
+        async def list_model_states(self, *, raise_on_timeout: bool = False):
+            competing_state = "unloaded"
+            if self.state == "loading":
+                if release_first.is_set():
+                    if first_refresh == "timeout" and not self.timed_out:
+                        self.timed_out = True
+                        raise TimeoutError("inventory temporarily unavailable")
+                    loading_refreshed.set()
+                    if first_refresh == "loading_requested":
+                        competing_state = "loading"
+                else:
+                    loading_observed.set()
+            return [
+                RouterModelState(
+                    id=loading, state=self.state if competing_state != "loading" else "loaded"
+                ),
+                RouterModelState(id=competing, state=competing_state),
+            ]
+
+        async def complete(self, request: ChatCompletionRequest) -> BackendResponse:
+            self.completions.append(request.model)
+            if request.model == loading:
+                self.state = "loading"
+                first_started.set()
+                await release_first.wait()
+                raise BackendResponseError(503, "loading")
+            return BackendResponse(request.model, "READY", "stop", 1, 1)
+
+    backend = _LoadingBackend()
+    registry = HostRegistry(new_registry_db_path())
+    policy = RoutingPolicy(rules=[PolicyRule(name="flat", score_fn=lambda c, ctx: 0.0)])
+    app = create_app(
+        registry=registry,
+        router=RoutingEngine(policy),
+        health_monitor=HealthMonitor(),
+        scheduling_queue=SchedulingQueue(),
+        backend_factories={"fake": lambda caps: backend},
+        metrics_registry=MetricsRegistry(),
+        alert_evaluator=AlertEvaluator([]),
+        key_store=_permissive_key_store(),
+        external_load_probe=inert_external_load_probe(),
+        lease_settings=LeaseSettings(min_active_nodes=0),
+        dispatch_wait_timeout=3,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway", headers=AUTH_HEADERS
+    ) as client:
+        response = await client.post(
+            "/v1/nodes/register",
+            json=_node_payload(
+                backend.backend_id,
+                "http://node-a:8081",
+                backend_type="fake",
+                swap_mode="router",
+                model_limits={name: {"autoload": True} for name in (loading, competing)},
+            ),
+        )
+        assert response.status_code == 200
+        assert (await client.get("/health/ready")).status_code == 200
+
+        async def chat(model: str) -> httpx.Response:
+            return await client.post(
+                "/v1/chat/completions",
+                json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            )
+
+        first = asyncio.create_task(chat(loading))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        if first_refresh == "loading_peer":
+            capacity = await client.get("/v1/capacity", params={"model": competing})
+            assert capacity.json() == {"total_max_concurrent_requests": 4}
+            lease = await client.post(
+                "/v1/node-leases", json={"holder": "test", "model": competing}
+            )
+            assert lease.status_code == 201, lease.text
+            assert lease.json()["host_id"] == backend.backend_id
+            released = await client.delete(
+                "/v1/node-leases", headers={"X-LLM-Node-Lease": lease.json()["token"]}
+            )
+            assert released.status_code == 200
+            loading_observed.clear()
+        second = asyncio.create_task(chat(competing))
+        try:
+            await asyncio.wait_for(loading_observed.wait(), timeout=2)
+            assert registry.in_flight(backend.backend_id) == 1
+            release_first.set()
+            assert (await asyncio.wait_for(first, timeout=2)).json()["error"]["code"] == (
+                "model_loading"
+            )
+            assert registry.in_flight(backend.backend_id) == 0
+            await asyncio.wait_for(loading_refreshed.wait(), timeout=2)
+            assert backend.completions == [loading]
+            assert backend.timed_out == (first_refresh == "timeout")
+            backend.state = "loaded"
+            assert (await asyncio.wait_for(second, timeout=2)).status_code == 200
+            assert backend.completions == [loading, competing]
+        finally:
+            release_first.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+
+
+def test_autoload_patch_survives_restart_and_can_be_cleared():
+    db_path = new_registry_db_path()
+    with _FakeRouterServer(models={"cold": {"value": "unloaded"}}, autoload=True) as router:
+        client = TestClient(_build_llamaserver_app(db_path=db_path), headers=AUTH_HEADERS)
+        limits = {"cold": {"max_concurrent_requests": 4}}
+        assert (
+            client.post(
+                "/v1/nodes/register",
+                json=_node_payload(
+                    "node-a", router.base_url, swap_mode="router", model_limits=limits
+                ),
+            ).status_code
+            == 200
+        )
+        client.get("/health/ready")
+        assert client.get("/v1/capacity", params={"model": "cold"}).json() == {
+            "total_max_concurrent_requests": 0
+        }
+
+        marked = {"cold": {"max_concurrent_requests": 4, "autoload": True}}
+        assert client.patch("/v1/nodes/node-a", json={"model_limits": marked}).status_code == 200
+        restarted = TestClient(_build_llamaserver_app(db_path=db_path), headers=AUTH_HEADERS)
+        restarted.get("/health/ready")
+        assert restarted.get("/v1/nodes").json()["nodes"][0]["model_limits"] == marked
+        assert restarted.get("/v1/capacity", params={"model": "cold"}).json() == {
+            "total_max_concurrent_requests": 4
+        }
+        assert restarted.patch("/v1/nodes/node-a", json={"model_limits": limits}).status_code == 200
+        assert restarted.get("/v1/capacity", params={"model": "cold"}).json() == {
+            "total_max_concurrent_requests": 0
+        }
+
+
+async def test_completed_swap_invalidates_loaded_observation_during_discovery():
+    peer_started = asyncio.Event()
+    release_peer = asyncio.Event()
+    resident_seen = asyncio.Event()
+
+    class _CatalogBackend:
+        def __init__(self, backend_id: str) -> None:
+            self.backend_id = backend_id
+            self.discovery_calls = 0
+            self.loaded = "resident"
+            self.completions: list[str] = []
+
+        async def check_health(self) -> BackendHealth:
+            return BackendHealth(healthy=True, detail="ok")
+
+        async def list_model_states(self, *, raise_on_timeout: bool = False):
+            if raise_on_timeout:
+                self.discovery_calls += 1
+            if self.backend_id == "node-b":
+                if self.discovery_calls == 1:
+                    peer_started.set()
+                    await release_peer.wait()
+                return []
+            if raise_on_timeout and self.discovery_calls == 1:
+                resident_seen.set()
+            return [
+                RouterModelState(id=model, state="loaded" if model == self.loaded else "unloaded")
+                for model in ("resident", "cold")
+            ]
+
+        async def complete(self, request: ChatCompletionRequest) -> BackendResponse:
+            self.completions.append(request.model)
+            self.loaded = request.model
+            return BackendResponse(
+                model=request.model,
+                content="READY",
+                finish_reason="stop",
+                prompt_tokens=1,
+                completion_tokens=1,
+            )
+
+    primary = _CatalogBackend("node-a")
+    peer = _CatalogBackend("node-b")
+    policy = RoutingPolicy(rules=[PolicyRule(name="flat", score_fn=lambda c, ctx: 0.0)])
+    app = create_app(
+        registry=HostRegistry(new_registry_db_path()),
+        router=RoutingEngine(policy),
+        health_monitor=HealthMonitor(),
+        scheduling_queue=SchedulingQueue(),
+        backend_factories={"fake": lambda caps: primary if "node-a" in caps.base_url else peer},
+        metrics_registry=MetricsRegistry(),
+        alert_evaluator=AlertEvaluator([]),
+        key_store=_permissive_key_store(),
+        external_load_probe=inert_external_load_probe(),
+        dispatch_wait_timeout=0.1,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway", headers=AUTH_HEADERS
+    ) as client:
+        for host in (primary, peer):
+            assert (
+                await client.post(
+                    "/v1/nodes/register",
+                    json=_node_payload(
+                        host.backend_id,
+                        f"http://{host.backend_id}:8081",
+                        backend_type="fake",
+                        swap_mode="router",
+                        model_limits={"cold": {"autoload": True}},
+                    ),
+                )
+            ).status_code == 200
+        await client.get("/health/ready")
+
+        async def chat(model: str) -> httpx.Response:
+            return await client.post(
+                "/v1/chat/completions",
+                json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            )
+
+        pending = asyncio.create_task(chat("resident"))
+        try:
+            await asyncio.wait_for(peer_started.wait(), timeout=2)
+            await asyncio.wait_for(resident_seen.wait(), timeout=2)
+            assert (await chat("cold")).status_code == 200
+        finally:
+            release_peer.set()
+            resident = await asyncio.wait_for(pending, timeout=2)
+
+        assert resident.status_code == 503
+        assert primary.completions == ["cold"]
 
 
 def test_backend_503_loading_response_on_router_maps_to_model_loading_without_failure():

@@ -751,8 +751,9 @@ class NodeFormScreen(ModalScreen[dict[str, object] | None]):
 
         return fields, None
 
-    def _collect_model_limits(self) -> tuple[dict[str, dict[str, int]], str | None]:
-        result: dict[str, dict[str, int]] = {}
+    def _collect_model_limits(self) -> tuple[dict[str, dict[str, int | bool]], str | None]:
+        result: dict[str, dict[str, int | bool]] = {}
+        existing = cast("dict[str, dict[str, object]] | None", self._node.get("model_limits")) or {}
         seen: set[str] = set()
         for row in self.query_one("#model-limits-rows", Vertical).query(".limit-row"):
             name = row.query_one(".limit-model", Input).value.strip()
@@ -765,10 +766,13 @@ class NodeFormScreen(ModalScreen[dict[str, object] | None]):
             if name in seen:
                 return {}, f'duplicate model name "{name}"'
             seen.add(name)
-            if not raw_slots and not raw_ctx:
+            autoload = existing.get(name, {}).get("autoload") is True
+            if not raw_slots and not raw_ctx and not autoload:
                 continue
 
-            entry: dict[str, int] = {}
+            entry: dict[str, int | bool] = {}
+            if autoload:
+                entry["autoload"] = True
             if raw_slots:
                 try:
                     slots = int(raw_slots)

@@ -90,6 +90,15 @@ implement the same `ChatBackend` port against an OpenAI-compatible chat endpoint
 
 - Registered via `swap_mode: "router"` on `POST /v1/nodes/register` or `PATCH /v1/nodes/{host_id}`
   (defaults to `"none"`).
+- **Configured on-demand models**. With `allowed_models` and `memory_budget_gb` both unset,
+  a model with `autoload: true` in its `model_limits` entry can accept completions and contribute
+  model-filtered capacity while the live router catalog reports it as unloaded and healthy.
+  The gateway forwards a completion to llama-server for loading. It waits for in-flight work
+  on a different model when either request is for a configured on-demand model. Requests for
+  the same model can use all of its slots. A different marked model that the router still
+  reports as loading also blocks dispatch after the gateway releases its slot.
+  Unmarked models on these nodes require a current loaded or sleeping observation.
+  A reservation for an autoload model invalidates earlier loaded-only observations.
 - **Per-model state and slot probing**: host probes call `GET /health` for router process liveness,
   `GET /models` for the model catalog and states, and `GET /slots?model=<name>` for the currently
   loaded model (falling back to one sleeping model if none are loaded; reporting `available: false`

@@ -70,6 +70,28 @@ Feature: llama-server backend adapter
     When list_models is called
     Then it queries GET /models and returns only loaded or sleeping models
 
+  Scenario: A configured router model autoloads through the gateway
+    Given a router node with no allowlist or memory budget and an autoload marker for a healthy unloaded model
+    When the model is requested through the gateway
+    Then the gateway forwards its exact name to the router to load and serve
+    And an unloaded entry without an autoload marker has zero capacity
+
+  Scenario: A cold request leaves active router work in place
+    Given a router node with an autoload model and an in-flight request on its resident model
+    When a request arrives for another configured model that the router has unloaded
+    Then the gateway waits for the in-flight work before sending the new request
+
+  Scenario: A pending swap protects a resident cache entry without explicit limits
+    Given a router node with an autoload marker for a cold model and no marker for its resident model
+    And a cold completion has reserved a gateway slot while the catalog still shows the resident model
+    When a request arrives for the resident model
+    Then the gateway does not forward the request during the swap
+
+  Scenario: A completed swap invalidates an earlier loaded-only observation
+    Given discovery observed a loaded unmarked model while another node's catalog is pending
+    When an autoload request completes and evicts that model before discovery finishes
+    Then the gateway does not forward the unmarked model using the earlier observation
+
   Scenario: Broken model on a router node does not take the node offline
     Given a registered llama-server router node serving a healthy model and a broken model
     When requests to the broken model fail repeatedly
