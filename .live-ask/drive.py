@@ -1,13 +1,12 @@
 import contextlib
 import json
-import os
-from pathlib import Path
 import socket
 import subprocess as sp
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpx
 
@@ -58,7 +57,7 @@ class Backend(BaseHTTPRequestHandler):
             self.send({"error": {"message": "Loading model"}}, 503)
             return
         chunks = [
-            {"choices": [{"delta": {"reasoning_content": "This fixture reasoning must stay private."}}]},
+            {"choices": [{"delta": {"reasoning_content": "Private fixture reasoning."}}]},
             {"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]},
             {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 12}},
         ]
@@ -101,7 +100,10 @@ def product():
             "ORCHESTRATOR_LMS_BINARY_PATH": str(scratch / "disabled-lms"),
         }, cwd=scratch, stdout=log, stderr=sp.STDOUT)
         try:
-            with httpx.Client(base_url=gateway, trust_env=False, headers={"Authorization": f"Bearer {key}"}) as client:
+            with httpx.Client(
+                base_url=gateway, trust_env=False,
+                headers={"Authorization": f"Bearer {key}"},
+            ) as client:
                 for _ in range(100):
                     try:
                         if client.get("/health/live").is_success:
@@ -132,15 +134,27 @@ with product() as (base, api, node_url, log):
     if mode == "deadline":
         probe = api.post("/v1/chat/completions", json=request)
         assert probe.json()["error"]["code"] == "model_loading", probe.text
-        emit("Persistent loading response", {"status": probe.status_code, "retry_after": probe.headers["Retry-After"], "body": probe.json()})
+        emit("Persistent loading response", {
+            "status": probe.status_code,
+            "retry_after": probe.headers["Retry-After"],
+            "body": probe.json(),
+        })
         start = time.monotonic()
         proc = run(base, ("Wait for model",), timeout=625)
         elapsed = time.monotonic() - start
         log.seek(0)
-        attempts = sum("POST /v1/chat/completions HTTP/1.1" in line and "503" in line for line in log)
-        emit("llm-ask after persistent loading", result(proc) | {"elapsed_s": round(elapsed, 2), "cli_503_responses": attempts - 1})
+        attempts = sum(
+            "POST /v1/chat/completions HTTP/1.1" in line and "503" in line
+            for line in log
+        )
+        emit("llm-ask after persistent loading", result(proc) | {
+            "elapsed_s": round(elapsed, 2), "cli_503_responses": attempts - 1,
+        })
         assert 599.5 <= elapsed <= 620 and attempts > 2
-        assert proc.returncode == 1 and not proc.stdout and "still loading after 600s" in proc.stderr
+        assert (
+            proc.returncode == 1 and not proc.stdout
+            and "still loading after 600s" in proc.stderr
+        )
         sys.exit(0)
 
     proc = run(base, ("What is a mutex?",), input="must not append")
@@ -168,7 +182,10 @@ with product() as (base, api, node_url, log):
         assert proc.returncode and not proc.stdout and len(received) == count
     proc = run(base, ("hello",), api_key="wrong-fixture-key")
     emit("llm-ask with wrong bearer key", result(proc))
-    assert proc.returncode == 1 and not proc.stdout and "HTTP 401" in proc.stderr and len(received) == count
+    assert (
+        proc.returncode == 1 and not proc.stdout
+        and "HTTP 401" in proc.stderr and len(received) == count
+    )
 
     answer_original = answer
     answer = ""
@@ -191,7 +208,11 @@ with product() as (base, api, node_url, log):
     ok(proc)
     assert load_started.is_set() and 4.9 <= elapsed <= 12
     log.seek(0)
-    cold = [line.strip().split('"')[1:3] for line in log if "POST /v1/chat/completions HTTP/" in line]
+    cold = [
+        line.strip().split('"')[1:3]
+        for line in log
+        if "POST /v1/chat/completions HTTP/" in line
+    ]
     emit("Gateway status sequence around cold load", cold[-2:])
     assert "503" in cold[-2][1] and "200" in cold[-1][1]
 
