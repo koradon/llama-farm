@@ -439,6 +439,9 @@ async def test_generation_parameters_are_forwarded_unchanged_when_set():
         model="test-model",
         messages=[Message(role="user", content="Hi")],
         temperature=0.0,
+        thinking_budget_tokens=2048,
+        top_p=0.95,
+        top_k=64,
         max_tokens=20000,
         chat_template_kwargs={"enable_thinking": False},
         response_format={"type": "json_object"},
@@ -450,6 +453,9 @@ async def test_generation_parameters_are_forwarded_unchanged_when_set():
 
     (payload,) = captured
     assert payload["temperature"] == 0.0
+    assert payload["thinking_budget_tokens"] == 2048
+    assert payload["top_p"] == 0.95
+    assert payload["top_k"] == 64
     assert payload["max_tokens"] == 20000
     assert payload["chat_template_kwargs"] == {"enable_thinking": False}
     assert payload["response_format"] == {"type": "json_object"}

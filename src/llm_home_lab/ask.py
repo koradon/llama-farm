@@ -1,20 +1,20 @@
 """``llm-ask``: one plain-text prompt in, the answer text out, with minimal token overhead."""
 
 import argparse
-import json
 import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TextIO
+from urllib.parse import urlsplit
 
 import httpx
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
-DEFAULT_MODEL = "gemma-4-26B-A4B-it"
+MODEL = "gemma-4-26B-A4B-it"
 DEFAULT_MAX_TOKENS = 4096
-DEFAULT_THINK_BUDGET = 2048
-DEFAULT_WAIT_S = 600.0
+THINK_BUDGET = 2048
+LOADING_WINDOW_S = 600.0
 # Room for the visible answer on top of the thinking budget.
 ANSWER_HEADROOM_TOKENS = 2500
 THINK_SAMPLING: Mapping[str, float | int] = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
@@ -35,73 +35,31 @@ class AskError(Exception):
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llm-ask",
+        allow_abbrev=False,
         description="Send one prompt to the local model and print only the answer text. "
         "Thinking is off by default. Endpoint: ORCHESTRATOR_BASE_URL, key: ORCHESTRATOR_API_KEY.",
     )
-    parser.add_argument("prompt", nargs="*", help="prompt text; stdin is appended when piped")
-    parser.add_argument("-s", "--system", help="system instruction")
+    parser.add_argument("prompt", nargs="?", help="prompt text or - to read stdin")
     parser.add_argument(
-        "--think",
-        nargs="?",
-        type=int,
-        const=DEFAULT_THINK_BUDGET,
-        default=None,
-        metavar="BUDGET",
-        help=f"enable thinking with a token budget (default {DEFAULT_THINK_BUDGET})",
+        "stdin_marker", nargs="?", choices=("-",), metavar="-", help="append stdin to the prompt"
     )
-    parser.add_argument("--max", type=int, dest="max_tokens", metavar="N", help="max_tokens")
-    parser.add_argument(
-        "--model",
-        default=None,
-        help=f"model name (env LLM_ASK_MODEL, else {DEFAULT_MODEL})",
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=None,
-        help="override the temperature (0 is refused together with --think)",
-    )
-    parser.add_argument(
-        "--wait",
-        type=float,
-        default=DEFAULT_WAIT_S,
-        metavar="SECONDS",
-        help="keep retrying this long while the model is loading or the gateway answers 503",
-    )
-    parser.add_argument("--raw", action="store_true", help="print the full JSON response")
+    parser.add_argument("--think", action="store_true", help="enable thinking with a fixed budget")
     return parser
 
 
-def build_body(
-    *,
-    model: str,
-    prompt: str,
-    system: str | None,
-    think: int | None,
-    max_tokens: int | None,
-    temperature: float | None,
-) -> dict[str, Any]:
-    if think is not None and think <= 0:
-        raise AskError("--think budget must be a positive number of tokens")
-    if think is not None and temperature is not None and temperature == 0:
-        raise AskError(
-            "temperature 0 with thinking on can loop forever; drop --temperature or --think"
-        )
-    messages: list[dict[str, str]] = []
-    if system:
-        messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": prompt})
-    body: dict[str, Any] = {"model": model, "messages": messages}
-    if think is None:
-        body["chat_template_kwargs"] = {"enable_thinking": False}
-        body["temperature"] = 0 if temperature is None else temperature
-        body["max_tokens"] = max_tokens or DEFAULT_MAX_TOKENS
-    else:
-        body["thinking_budget_tokens"] = think
+def build_body(*, prompt: str, think: bool) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if think:
         body.update(THINK_SAMPLING)
-        if temperature is not None:
-            body["temperature"] = temperature
-        body["max_tokens"] = max_tokens or think + ANSWER_HEADROOM_TOKENS
+        body["thinking_budget_tokens"] = THINK_BUDGET
+        body["max_tokens"] = THINK_BUDGET + ANSWER_HEADROOM_TOKENS
+    else:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["temperature"] = 0
+        body["max_tokens"] = DEFAULT_MAX_TOKENS
     return body
 
 
@@ -128,11 +86,10 @@ def post_with_retry(
     headers: Mapping[str, str],
     body: Mapping[str, Any],
     *,
-    wait_s: float,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> httpx.Response:
-    deadline = clock() + wait_s
+    deadline = clock() + LOADING_WINDOW_S
     while True:
         try:
             response = client.post(url, headers=headers, json=body)
@@ -141,11 +98,16 @@ def post_with_retry(
         if response.status_code != 503:
             return response
         code, message = _error_info(response)
+        if code != "model_loading":
+            return response
         delay = _retry_delay(response)
-        if clock() + delay > deadline:
-            what = "model still loading" if code == "model_loading" else "gateway busy (503)"
-            raise AskError(f"gave up after {wait_s:g}s: {what}: {message}".rstrip(": "))
-        sleep(delay)
+        if clock() + delay < deadline:
+            sleep(delay)
+            if clock() < deadline:
+                continue
+        raise AskError(
+            f"gave up after {LOADING_WINDOW_S:g}s: model still loading: {message}".rstrip(": ")
+        )
 
 
 def _answer(response: httpx.Response) -> tuple[str, str | None, int]:
@@ -172,30 +134,25 @@ def run(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     try:
-        args = _parser().parse_args(list(argv))
+        args = _parser().parse_intermixed_args(list(argv))
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
 
-    parts = [" ".join(args.prompt)] if args.prompt else []
-    if not stdin.isatty():
+    prompt = args.prompt or ""
+    if args.prompt == "-" or (args.prompt is None and not stdin.isatty()):
+        prompt = stdin.read()
+    elif args.stdin_marker == "-":
         piped = stdin.read()
-        if piped.strip():
-            parts.append(piped)
-    prompt = "\n\n".join(parts)
+        if piped:
+            prompt = f"{prompt}\n\n{piped}"
 
     try:
         if not prompt.strip():
             raise AskError("no prompt: pass text as an argument or pipe it on stdin")
-        model = args.model or env.get("LLM_ASK_MODEL") or DEFAULT_MODEL
-        body = build_body(
-            model=model,
-            prompt=prompt,
-            system=args.system,
-            think=args.think,
-            max_tokens=args.max_tokens,
-            temperature=args.temperature,
-        )
+        body = build_body(prompt=prompt, think=args.think)
         base = (env.get("ORCHESTRATOR_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
+        if not urlsplit(base).path:
+            base += "/v1"
         headers = {"Content-Type": "application/json"}
         if env.get("ORCHESTRATOR_API_KEY"):
             headers["Authorization"] = f"Bearer {env['ORCHESTRATOR_API_KEY']}"
@@ -205,24 +162,20 @@ def run(
                 f"{base}/chat/completions",
                 headers,
                 body,
-                wait_s=args.wait,
                 sleep=sleep,
                 clock=clock,
             )
         if response.status_code >= 400:
             code, message = _error_info(response)
             if code == "model_not_available":
-                raise AskError(f"no node serves model {model!r}: {message}")
+                raise AskError(f"no node serves model {MODEL!r}: {message}")
             raise AskError(f"HTTP {response.status_code}: {message or 'request failed'}")
         text, finish_reason, tokens = _answer(response)
     except AskError as exc:
         stderr.write(f"llm-ask: {str(exc).splitlines()[0] if str(exc) else 'error'}\n")
         return EXIT_ERROR
 
-    if args.raw:
-        stdout.write(json.dumps(response.json(), ensure_ascii=False) + "\n")
-    else:
-        stdout.write(text if text.endswith("\n") else text + "\n")
+    stdout.write(text if text.endswith("\n") else text + "\n")
     if finish_reason == "length":
         stderr.write(f"llm-ask: truncated at {tokens or body['max_tokens']} tokens\n")
         return EXIT_TRUNCATED

@@ -2,8 +2,9 @@ import io
 import json
 
 import httpx
+import pytest
 
-from llm_home_lab.ask import EXIT_ERROR, EXIT_TRUNCATED, run
+from llm_home_lab.ask import EXIT_ERROR, EXIT_TRUNCATED, EXIT_USAGE, run
 
 
 class _Tty(io.StringIO):
@@ -88,10 +89,11 @@ def test_default_request_turns_thinking_off_with_temperature_zero():
     }
 
 
-def test_think_sends_budget_sampling_and_headroom():
+@pytest.mark.parametrize("argv", [("--think", "hard question"), ("hard question", "--think")])
+def test_think_sends_budget_sampling_and_headroom(argv):
     h = _Harness([_ok()])
 
-    code = h.invoke("hard question", "--think")
+    code = h.invoke(*argv)
 
     assert code == 0
     assert h.body["thinking_budget_tokens"] == 2048
@@ -100,66 +102,91 @@ def test_think_sends_budget_sampling_and_headroom():
     assert "chat_template_kwargs" not in h.body
 
 
-def test_think_budget_and_explicit_max():
-    h = _Harness([_ok()])
-
-    h.invoke("q", "--think", "1000", "--max", "3000")
-
-    assert h.body["thinking_budget_tokens"] == 1000
-    assert h.body["max_tokens"] == 3000
-
-
-def test_think_with_temperature_zero_is_refused_without_a_request():
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--think", "1000"),
+        ("--temperature", "0"),
+        ("--max", "3000"),
+        ("--model", "other"),
+        ("--raw",),
+        ("--system", "instruction"),
+        ("--wait", "25"),
+    ],
+)
+def test_removed_options_are_rejected(options):
     h = _Harness([])
 
-    code = h.invoke("q", "--think", "--temperature", "0")
+    code = h.invoke("q", *options)
 
-    assert code == EXIT_ERROR
+    assert code == EXIT_USAGE
     assert h.requests == []
-    assert "temperature 0" in h.err.getvalue()
     assert h.out.getvalue() == ""
 
 
-def test_stdin_is_appended_after_argument_and_system_is_sent():
+def test_positional_prompt_does_not_read_an_inherited_pipe():
+    class UnreadablePipe(io.StringIO):
+        def read(self, size: int = -1) -> str:
+            raise AssertionError("stdin should never be read")
+
+    h = _Harness([_ok()])
+    h.stdin = UnreadablePipe()
+
+    code = h.invoke("summarize")
+
+    assert code == 0
+    assert h.body["messages"] == [{"role": "user", "content": "summarize"}]
+
+
+def test_stdin_is_appended_after_explicit_marker():
     h = _Harness([_ok()], stdin="file body\n")
 
-    h.invoke("summarize:", "-s", "be terse")
+    code = h.invoke("--think", "summarize:", "-")
 
+    assert code == 0
     assert h.body["messages"] == [
-        {"role": "system", "content": "be terse"},
         {"role": "user", "content": "summarize:\n\nfile body\n"},
     ]
 
 
-def test_stdin_alone_is_the_prompt():
+@pytest.mark.parametrize("argv", [(), ("-",)])
+def test_stdin_alone_is_the_prompt(argv):
     h = _Harness([_ok()], stdin="only stdin")
 
-    h.invoke("-s", "classify")
+    code = h.invoke(*argv)
 
-    assert h.body["messages"][-1] == {"role": "user", "content": "only stdin"}
+    assert code == 0
+    assert h.body["messages"] == [{"role": "user", "content": "only stdin"}]
 
 
-def test_model_from_env_and_flag_wins():
-    h = _Harness([_ok(), _ok()], env={"LLM_ASK_MODEL": "env-model"})
+def test_model_is_fixed_even_with_an_inherited_model_setting():
+    h = _Harness([_ok()], env={"LLM_ASK_MODEL": "other"})
 
-    h.invoke("a")
-    h.invoke("b", "--model", "flag-model")
+    h.invoke("q")
 
-    assert [json.loads(r.content)["model"] for r in h.requests] == ["env-model", "flag-model"]
+    assert h.body["model"] == "gemma-4-26B-A4B-it"
+
+
+def test_bare_gateway_origin_uses_v1():
+    h = _Harness([_ok()], env={"ORCHESTRATOR_BASE_URL": "http://127.0.0.1:8081/"})
+
+    h.invoke("q")
+
+    assert h.requests[0].url.path == "/v1/chat/completions"
 
 
 def test_base_url_and_bearer_key_from_env():
     h = _Harness(
         [_ok()],
         env={
-            "ORCHESTRATOR_BASE_URL": "http://gateway:8080/lease/tok/v1/",
+            "ORCHESTRATOR_BASE_URL": "http://127.0.0.1:8080/lease/tok/v1/",
             "ORCHESTRATOR_API_KEY": "k1",
         },
     )
 
     h.invoke("q")
 
-    assert str(h.requests[0].url) == "http://gateway:8080/lease/tok/v1/chat/completions"
+    assert str(h.requests[0].url) == "http://127.0.0.1:8080/lease/tok/v1/chat/completions"
     assert h.requests[0].headers["Authorization"] == "Bearer k1"
 
 
@@ -182,14 +209,6 @@ def test_stdout_is_only_the_answer_never_reasoning():
     assert "SECRET" not in h.out.getvalue() + h.err.getvalue()
 
 
-def test_raw_prints_full_json():
-    h = _Harness([_ok("x")])
-
-    h.invoke("q", "--raw")
-
-    assert json.loads(h.out.getvalue())["choices"][0]["message"]["content"] == "x"
-
-
 def test_model_loading_is_retried_then_succeeds():
     loading = _error(503, "model_loading", "loading", retry_after="7")
     h = _Harness([loading, loading, _ok("ready")])
@@ -202,17 +221,29 @@ def test_model_loading_is_retried_then_succeeds():
     assert len(h.requests) == 3
 
 
-def test_retry_window_exhausted():
-    loading = _error(503, "model_loading", "loading", retry_after="10")
-    h = _Harness([loading] * 10)
+@pytest.mark.parametrize("error_code", ["", "model_capacity_exceeded", "backend_unavailable"])
+def test_other_503_responses_are_not_retried(error_code):
+    h = _Harness([_error(503, error_code, "unavailable")])
 
-    code = h.invoke("q", "--wait", "25")
+    code = h.invoke("q")
 
     assert code == EXIT_ERROR
-    assert len(h.requests) == 3
+    assert len(h.requests) == 1
+    assert h.sleeps == []
+    assert h.err.getvalue() == "llm-ask: HTTP 503: unavailable\n"
+
+
+def test_retry_window_exhausted():
+    loading = _error(503, "model_loading", "loading", retry_after="30")
+    h = _Harness([loading] * 20)
+
+    code = h.invoke("q")
+
+    assert code == EXIT_ERROR
+    assert len(h.requests) == 20
+    assert h.now == 570
     assert h.out.getvalue() == ""
-    assert "gave up after 25s" in h.err.getvalue()
-    assert h.err.getvalue().count("\n") == 1
+    assert h.err.getvalue() == "llm-ask: gave up after 600s: model still loading: loading\n"
 
 
 def test_truncation_prints_text_warns_and_exits_3():
