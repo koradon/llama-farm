@@ -1,0 +1,1 @@
+{"clients": [{"client_id": "live-fixture", "allowed_path_prefixes": ["/"], "keys": [{"key": "fixture-only-key", "expires_at": null}]}]}
