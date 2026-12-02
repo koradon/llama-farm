@@ -18,14 +18,11 @@ LOADING_WINDOW_S = 600.0
 # Room for the visible answer on top of the thinking budget.
 ANSWER_HEADROOM_TOKENS = 2500
 THINK_SAMPLING: Mapping[str, float | int] = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
-RETRY_FALLBACK_S = 5.0
-RETRY_MAX_S = 30.0
 REQUEST_TIMEOUT = httpx.Timeout(1800.0, connect=10.0)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
-EXIT_TRUNCATED = 3
 
 
 class AskError(Exception):
@@ -72,14 +69,6 @@ def _error_info(response: httpx.Response) -> tuple[str, str]:
         return "", response.text.strip()[:200]
 
 
-def _retry_delay(response: httpx.Response) -> float:
-    try:
-        delay = float(response.headers["Retry-After"])
-    except (KeyError, ValueError):
-        return RETRY_FALLBACK_S
-    return min(max(delay, 1.0), RETRY_MAX_S)
-
-
 def post_with_retry(
     client: httpx.Client,
     url: str,
@@ -100,24 +89,19 @@ def post_with_retry(
         code, message = _error_info(response)
         if code != "model_loading":
             return response
-        delay = _retry_delay(response)
-        if clock() + delay < deadline:
-            sleep(delay)
-            if clock() < deadline:
-                continue
-        raise AskError(
-            f"gave up after {LOADING_WINDOW_S:g}s: model still loading: {message}".rstrip(": ")
-        )
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(int(response.headers["Retry-After"]), remaining))
+        if clock() >= deadline:
+            break
+    raise AskError(f"model still loading after {LOADING_WINDOW_S:g}s: {message}".rstrip(": "))
 
 
-def _answer(response: httpx.Response) -> tuple[str, str | None, int]:
-    """Return ``(text, finish_reason, completion_tokens)``; never any reasoning content."""
+def _answer(response: httpx.Response) -> str:
     try:
-        payload = response.json()
-        choice = payload["choices"][0]
-        text = choice["message"].get("content") or ""
-        usage = payload.get("usage") or {}
-        return str(text), choice.get("finish_reason"), int(usage.get("completion_tokens") or 0)
+        choice = response.json()["choices"][0]
+        return str(choice["message"].get("content") or "")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise AskError("unexpected response shape from gateway") from exc
 
@@ -156,7 +140,7 @@ def run(
         headers = {"Content-Type": "application/json"}
         if env.get("ORCHESTRATOR_API_KEY"):
             headers["Authorization"] = f"Bearer {env['ORCHESTRATOR_API_KEY']}"
-        with httpx.Client(transport=transport, timeout=REQUEST_TIMEOUT) as client:
+        with httpx.Client(transport=transport, timeout=REQUEST_TIMEOUT, trust_env=False) as client:
             response = post_with_retry(
                 client,
                 f"{base}/chat/completions",
@@ -166,19 +150,14 @@ def run(
                 clock=clock,
             )
         if response.status_code >= 400:
-            code, message = _error_info(response)
-            if code == "model_not_available":
-                raise AskError(f"no node serves model {MODEL!r}: {message}")
+            _, message = _error_info(response)
             raise AskError(f"HTTP {response.status_code}: {message or 'request failed'}")
-        text, finish_reason, tokens = _answer(response)
+        text = _answer(response)
     except AskError as exc:
         stderr.write(f"llm-ask: {str(exc).splitlines()[0] if str(exc) else 'error'}\n")
         return EXIT_ERROR
 
     stdout.write(text if text.endswith("\n") else text + "\n")
-    if finish_reason == "length":
-        stderr.write(f"llm-ask: truncated at {tokens or body['max_tokens']} tokens\n")
-        return EXIT_TRUNCATED
     return EXIT_OK
 
 

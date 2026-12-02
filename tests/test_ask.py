@@ -1,10 +1,12 @@
 import io
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 import httpx
 import pytest
 
-from llm_home_lab.ask import EXIT_ERROR, EXIT_TRUNCATED, EXIT_USAGE, run
+from llm_home_lab.ask import EXIT_ERROR, EXIT_USAGE, run
 
 
 class _Tty(io.StringIO):
@@ -12,17 +14,15 @@ class _Tty(io.StringIO):
         return True
 
 
-def _ok(text: str = "hello", finish: str = "stop", tokens: int = 7) -> httpx.Response:
+def _ok(text: str = "hello") -> httpx.Response:
     return httpx.Response(
         200,
         json={
             "choices": [
                 {
                     "message": {"content": text, "reasoning_content": "SECRET THOUGHTS"},
-                    "finish_reason": finish,
                 }
             ],
-            "usage": {"completion_tokens": tokens},
         },
     )
 
@@ -190,6 +190,38 @@ def test_base_url_and_bearer_key_from_env():
     assert h.requests[0].headers["Authorization"] == "Bearer k1"
 
 
+def test_inherited_http_proxy_is_ignored(monkeypatch):
+    class GatewayHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(_ok("direct answer").content)
+
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+    h = _Harness([])
+    with HTTPServer(("127.0.0.1", 0), GatewayHandler) as server:
+        server_thread = Thread(target=server.serve_forever)
+        server_thread.start()
+        try:
+            code = run(
+                ["q"],
+                env={"ORCHESTRATOR_BASE_URL": f"http://127.0.0.1:{server.server_port}"},
+                stdin=h.stdin,
+                stdout=h.out,
+                stderr=h.err,
+            )
+        finally:
+            server.shutdown()
+            server_thread.join()
+
+    assert code == 0
+    assert h.out.getvalue() == "direct answer\n"
+
+
 def test_no_auth_header_without_key():
     h = _Harness([_ok()])
 
@@ -234,36 +266,17 @@ def test_other_503_responses_are_not_retried(error_code):
 
 
 def test_retry_window_exhausted():
-    loading = _error(503, "model_loading", "loading", retry_after="30")
+    loading = _error(503, "model_loading", "loading", retry_after="31")
     h = _Harness([loading] * 20)
 
     code = h.invoke("q")
 
     assert code == EXIT_ERROR
     assert len(h.requests) == 20
-    assert h.now == 570
+    assert h.sleeps == [31] * 19 + [11]
+    assert h.now == 600
     assert h.out.getvalue() == ""
-    assert h.err.getvalue() == "llm-ask: gave up after 600s: model still loading: loading\n"
-
-
-def test_truncation_prints_text_warns_and_exits_3():
-    h = _Harness([_ok("partial", finish="length", tokens=4096)])
-
-    code = h.invoke("q")
-
-    assert code == EXIT_TRUNCATED
-    assert h.out.getvalue() == "partial\n"
-    assert h.err.getvalue() == "llm-ask: truncated at 4096 tokens\n"
-
-
-def test_model_not_available_reports_no_node():
-    h = _Harness([_error(400, "model_not_available", "Model 'x' is not available")])
-
-    code = h.invoke("q")
-
-    assert code == EXIT_ERROR
-    assert "no node serves model" in h.err.getvalue()
-    assert h.out.getvalue() == ""
+    assert h.err.getvalue() == "llm-ask: model still loading after 600s: loading\n"
 
 
 def test_http_error_shows_body_message():

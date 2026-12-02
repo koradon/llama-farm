@@ -446,6 +446,7 @@ covers `/v1/node-leases` and `/v1/chat/completions` (a prefix of `/v1/` does).
 a call costs roughly 800-2000 tokens instead of risking a runaway reasoning loop. It always
 uses `gemma-4-26B-A4B-it` and reads `ORCHESTRATOR_BASE_URL` (default `http://127.0.0.1:8080/v1`)
 and `ORCHESTRATOR_API_KEY`. A bare gateway origin uses the `/v1` API prefix.
+Requests go directly to the gateway and ignore proxy environment variables.
 Do not install it with `uv tool` or `pipx`; run it from a checkout with `uv run llm-ask`.
 
 ```bash
@@ -465,9 +466,9 @@ Inside a node lease, the wrapper sets `ORCHESTRATOR_BASE_URL`, so nothing else c
 `uv run llm-home-lab-run --model gemma-4-26B-A4B-it -- uv run llm-ask "..."`.
 
 Cold loading requires `autoload: true` for the model. On a `503 model_loading` response,
-`llm-ask` retries within a fixed 600-second window.
-Exit codes: 0 ok, 1 error (one line on stderr), 3 output truncated at `max_tokens`. Tool calls are
-not supported; it is text in, text out.
+`llm-ask` follows the gateway retry delay and gives up if the model is still loading when the
+600-second window ends. Exit code 0 indicates success, and exit code 1 reports an error on
+stderr. The command accepts plain text and prints the answer text.
 
 ## Terminal dashboard (TUI)
 
