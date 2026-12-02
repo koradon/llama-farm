@@ -96,9 +96,14 @@ def post_with_retry(
 def _answer(response: httpx.Response) -> str:
     try:
         choice = response.json()["choices"][0]
-        return str(choice["message"].get("content") or "")
+        text = choice["message"].get("content")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise AskError("unexpected response shape from gateway") from exc
+    if text is None or (isinstance(text, str) and not text.strip()):
+        raise AskError("gateway returned an empty answer")
+    if not isinstance(text, str):
+        raise AskError("unexpected response shape from gateway")
+    return text
 
 
 def run(

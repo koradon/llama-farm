@@ -26,9 +26,9 @@ class ChatCompletionRequest(BaseModel):
     session_id: str | None = None
     task_type: str | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
-    thinking_budget_tokens: int | None = None
-    top_p: float | None = None
-    top_k: int | None = None
+    thinking_budget_tokens: int | None = Field(default=None, ge=-1, le=2**31 - 1)
+    top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    top_k: int | None = Field(default=None, ge=-(2**31), le=2**31 - 1)
     max_tokens: int | None = Field(default=None, gt=0)
     chat_template_kwargs: dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None

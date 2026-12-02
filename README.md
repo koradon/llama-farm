@@ -87,18 +87,21 @@ orchestrator won't just load it for you.
 
 ### Generation parameters
 
-Besides `model` and `messages`, the request accepts five optional parameters that are forwarded
-to the backend unchanged when you set them (and omitted when you do not):
+Besides `model` and `messages`, the request accepts the optional generation parameters below. The
+gateway forwards supplied values to the indicated backends and omits unset fields.
 
 | Field | Type | Notes |
 | --- | --- | --- |
 | `temperature` | number, 0–2 | Sampling temperature. |
+| `thinking_budget_tokens` | integer, −1 to 2³¹−1 | llama-server only. −1 allows unrestricted thinking, and 0 ends thinking immediately. |
+| `top_p` | finite number, 0–1 | llama-server only. Nucleus sampling threshold. |
+| `top_k` | signed 32-bit integer | llama-server only. Nonpositive values disable top-k filtering. |
 | `max_tokens` | integer > 0 | Generation cap (a runaway guard); no upper bound. |
 | `chat_template_kwargs` | object | llama-server nodes only, e.g. `{"enable_thinking": false}` to switch Gemma-4 thinking off per call. Never sent to LM Studio nodes. |
 | `response_format` | object | e.g. `{"type": "json_object"}` or a `json_schema` format. |
 | `reasoning_effort` | non-empty string | llama-server nodes only, e.g. `"off"` or `"no_think"`. Never sent to LM Studio nodes. |
 
-Invalid values return `400 invalid_request_error`. Other fields (`top_p`, `stop`, …) are still
+Invalid values return `400 invalid_request_error`. Other fields (`stop`, `seed`, …) are still
 ignored. The response exposes the backend's `finish_reason` (`choices[0].finish_reason`, or on the
 final streamed delta), so a generation cut off by `max_tokens` shows `"length"`.
 
@@ -447,7 +450,7 @@ a call costs roughly 800-2000 tokens instead of risking a runaway reasoning loop
 uses `gemma-4-26B-A4B-it` and reads `ORCHESTRATOR_BASE_URL` (default `http://127.0.0.1:8080/v1`)
 and `ORCHESTRATOR_API_KEY`. A bare gateway origin uses the `/v1` API prefix.
 Requests go directly to the gateway and ignore proxy environment variables.
-Do not install it with `uv tool` or `pipx`; run it from a checkout with `uv run llm-ask`.
+Run it from a checkout with `uv run llm-ask`.
 
 ```bash
 uv run llm-ask "Explain what a mutex is in one sentence"

@@ -239,6 +239,17 @@ def test_stdout_is_only_the_answer_never_reasoning():
     assert "SECRET" not in h.out.getvalue() + h.err.getvalue()
 
 
+@pytest.mark.parametrize("text", ["", " \n\t"])
+def test_empty_answer_reports_error(text):
+    h = _Harness([_ok(text)])
+
+    code = h.invoke("q")
+
+    assert code == EXIT_ERROR
+    assert h.out.getvalue() == ""
+    assert h.err.getvalue() == "llm-ask: gateway returned an empty answer\n"
+
+
 def test_model_loading_is_retried_then_succeeds():
     loading = _error(503, "model_loading", "loading", retry_after="7")
     h = _Harness([loading, loading, _ok("ready")])

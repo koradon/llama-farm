@@ -133,7 +133,7 @@ def test_unrecognized_top_level_field_is_tolerated():
     payload = {
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hi"}],
-        "top_p": 0.9,
+        "stop": ["END"],
     }
 
     response = client.post("/v1/chat/completions", json=payload)
@@ -348,6 +348,14 @@ def test_generation_parameters_default_to_unset():
         {"temperature": -0.1},
         {"temperature": 2.5},
         {"temperature": "hot"},
+        {"thinking_budget_tokens": -2},
+        {"thinking_budget_tokens": 2**31},
+        {"top_p": "NaN"},
+        {"top_p": "Infinity"},
+        {"top_p": -0.01},
+        {"top_p": 1.01},
+        {"top_k": -(2**31) - 1},
+        {"top_k": 2**31},
         {"chat_template_kwargs": "enable_thinking"},
         {"chat_template_kwargs": ["enable_thinking"]},
         {"response_format": "json"},
