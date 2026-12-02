@@ -440,6 +440,33 @@ choose the node. Details, including force-release, are in
 An API key used both to reserve and to call `/v1/chat/completions` needs a path prefix that
 covers `/v1/node-leases` and `/v1/chat/completions` (a prefix of `/v1/` does).
 
+## Asking the local model from a shell (`llm-ask`)
+
+`llm-ask` sends one plain-text prompt and prints only the answer, with thinking off by default so
+a call costs roughly 800-2000 tokens instead of risking a runaway reasoning loop. It reads
+`ORCHESTRATOR_BASE_URL` (default `http://127.0.0.1:8080/v1`, for example `http://gateway:8080/v1`)
+and `ORCHESTRATOR_API_KEY`; the model is `--model`, else `LLM_ASK_MODEL`, else `gemma-4-26B-A4B-it`.
+Do not install it with `uv tool` or `pipx`; run it from a checkout with `uv run llm-ask`.
+
+```bash
+uv run llm-ask "Explain what a mutex is in one sentence"
+cat error.log | uv run llm-ask -s "Name the root cause in one line"
+uv run llm-ask "Translate to German:" < note.txt
+uv run llm-ask --think "Find the bug in this algorithm: ..."
+uv run llm-ask --wait 900 --max 1000 --raw "ping"
+```
+
+With thinking on, the model can fall into a re-check loop and never answer, so `--think` always
+sends a token budget (default 2048) with temperature 1.0, top_p 0.95, top_k 64, and sets
+`max_tokens` to the budget plus 2500. Temperature 0 together with `--think` is refused.
+
+Inside a node lease, the wrapper sets `ORCHESTRATOR_BASE_URL`, so nothing else changes:
+`uv run llm-home-lab-run --model gemma-4-26B-A4B-it -- uv run llm-ask "..."`.
+
+An unloaded model answers `model_loading`; `llm-ask` retries for `--wait` seconds (default 600).
+Exit codes: 0 ok, 1 error (one line on stderr), 3 output truncated at `max_tokens`. Tool calls are
+not supported; it is text in, text out.
+
 ## Terminal dashboard (TUI)
 
 A terminal dashboard shows live node health, completion metrics, and node load —
