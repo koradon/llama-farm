@@ -61,9 +61,10 @@ def _error_info(response: httpx.Response) -> tuple[str, str]:
     """Return ``(code, message)`` from an OpenAI-style error body, tolerating junk."""
     try:
         error = response.json()["error"]
-        return str(error.get("code") or ""), str(error.get("message") or "")
+        message = error.get("message")
+        return str(error.get("code") or ""), message if isinstance(message, str) else ""
     except (ValueError, KeyError, TypeError, AttributeError):
-        return "", response.text.strip()[:200]
+        return "", ""
 
 
 def post_with_retry(
@@ -147,7 +148,7 @@ def run(
             )
         if response.status_code >= 400:
             _, message = _error_info(response)
-            raise AskError(f"HTTP {response.status_code}: {message or 'request failed'}")
+            raise AskError(f"HTTP {response.status_code}: {message.strip() or 'request failed'}")
         text = _answer(response)
     except AskError as exc:
         stderr.write(f"llm-ask: {str(exc).splitlines()[0] if str(exc) else 'error'}\n")

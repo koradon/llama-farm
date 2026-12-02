@@ -306,6 +306,15 @@ def test_http_error_shows_body_message():
     assert h.err.getvalue() == "llm-ask: HTTP 401: bad key\n"
 
 
+def test_http_error_without_structured_message_shows_status():
+    h = _Harness([httpx.Response(502, text="<html>Bad gateway</html>")])
+
+    code = h.invoke("q")
+
+    assert code == EXIT_ERROR
+    assert h.err.getvalue() == "llm-ask: HTTP 502: request failed\n"
+
+
 def test_unreachable_gateway():
     h = _Harness([httpx.ConnectError("refused")])
 
