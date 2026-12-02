@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 GENERATION_FIELDS = (
     "temperature",
@@ -33,6 +33,13 @@ class ChatCompletionRequest(BaseModel):
     chat_template_kwargs: dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
     reasoning_effort: str | None = Field(default=None, min_length=1)
+
+    @field_validator("thinking_budget_tokens", "top_p", "top_k", mode="before")
+    @classmethod
+    def reject_boolean_generation_controls(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("generation control must be numeric")
+        return value
 
     def unset_generation_fields(self) -> set[str]:
         """Names of the optional generation parameters the client did not set.
