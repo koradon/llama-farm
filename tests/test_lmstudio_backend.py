@@ -505,6 +505,20 @@ async def test_lmstudio_never_forwards_reasoning_effort():
     assert "reasoning_effort" not in payload
 
 
+async def test_lmstudio_omits_llamaserver_thinking_controls():
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[Message(role="user", content="Hi")],
+        thinking_budget_tokens=2048,
+        top_p=0.95,
+        top_k=64,
+    )
+
+    payload = await _lmstudio_payload_for(request)
+
+    assert {"thinking_budget_tokens", "top_p", "top_k"}.isdisjoint(payload)
+
+
 async def test_lmstudio_payload_omits_unset_generation_parameters():
     request = ChatCompletionRequest(
         model="test-model", messages=[Message(role="user", content="Hi")]

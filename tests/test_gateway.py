@@ -133,7 +133,7 @@ def test_unrecognized_top_level_field_is_tolerated():
     payload = {
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hi"}],
-        "top_p": 0.9,
+        "stop": ["END"],
     }
 
     response = client.post("/v1/chat/completions", json=payload)
@@ -300,6 +300,9 @@ def test_generation_parameters_reach_the_backend_request(stream):
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hi"}],
         "stream": stream,
+        "thinking_budget_tokens": 2048,
+        "top_p": 0.95,
+        "top_k": 64,
     } | FACTS_SERVICE_GENERATION_PARAMS
 
     response = client.post("/v1/chat/completions", json=payload)
@@ -311,6 +314,7 @@ def test_generation_parameters_reach_the_backend_request(stream):
     assert request.chat_template_kwargs == {"enable_thinking": False}
     assert request.response_format == FACTS_SERVICE_GENERATION_PARAMS["response_format"]
     assert request.reasoning_effort == "off"
+    assert (request.thinking_budget_tokens, request.top_p, request.top_k) == (2048, 0.95, 64)
 
 
 def test_generation_parameters_default_to_unset():
@@ -324,6 +328,9 @@ def test_generation_parameters_default_to_unset():
     (request,) = backend.requests
     assert request.unset_generation_fields() == {
         "temperature",
+        "thinking_budget_tokens",
+        "top_p",
+        "top_k",
         "max_tokens",
         "chat_template_kwargs",
         "response_format",
@@ -341,6 +348,17 @@ def test_generation_parameters_default_to_unset():
         {"temperature": -0.1},
         {"temperature": 2.5},
         {"temperature": "hot"},
+        {"thinking_budget_tokens": False},
+        {"top_p": True},
+        {"top_k": True},
+        {"thinking_budget_tokens": -2},
+        {"thinking_budget_tokens": 2**31},
+        {"top_p": "NaN"},
+        {"top_p": "Infinity"},
+        {"top_p": -0.01},
+        {"top_p": 1.01},
+        {"top_k": -(2**31) - 1},
+        {"top_k": 2**31},
         {"chat_template_kwargs": "enable_thinking"},
         {"chat_template_kwargs": ["enable_thinking"]},
         {"response_format": "json"},

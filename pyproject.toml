@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
+llm-ask = "llm_home_lab.ask:main"
 llm-home-lab = "llm_home_lab.main:run"
 llm-home-lab-rotate-key = "llm_home_lab.security.rotate_keys:main"
 llm-home-lab-run = "llm_home_lab.leases.runner:main"

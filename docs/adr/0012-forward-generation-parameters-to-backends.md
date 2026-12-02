@@ -30,7 +30,10 @@ We will add four optional fields to `ChatCompletionRequest` — `temperature`, `
   `response_format`). `chat_template_kwargs` is a llama.cpp extension and is never forwarded:
   LM Studio's acceptance of it was not verified, and a silently ignored or rejected field would be
   worse than an explicit omission.
-- **No other request fields** (`top_p`, `stop`, `seed`, …) are forwarded; they remain dropped.
+- **Additional llama-server controls**: the gateway forwards `thinking_budget_tokens`, `top_p`,
+  and `top_k` when supplied. LM Studio omits all three. The request model accepts budgets from
+  −1 to 2³¹−1, finite probabilities from 0 to 1, and signed 32-bit top-k values.
+- **Unrecognized request fields** such as `stop` and `seed` are ignored.
 
 ## Consequences
 

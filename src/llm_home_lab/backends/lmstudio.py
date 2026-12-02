@@ -186,10 +186,16 @@ class LMStudioBackend:
 
 
 def _to_lmstudio_payload(request: ChatCompletionRequest, model: str) -> dict[str, object]:
-    # chat_template_kwargs and reasoning_effort are not forwarded to LM Studio (ADR-0012).
-    excluded = {"stream", "chat_template_kwargs", "reasoning_effort"} | (
-        request.unset_generation_fields()
-    )
+    # llama-server-only fields (chat_template_kwargs, reasoning_effort, thinking_budget_tokens,
+    # top_p, top_k) are not forwarded to LM Studio (ADR-0012).
+    excluded = {
+        "stream",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "thinking_budget_tokens",
+        "top_p",
+        "top_k",
+    } | request.unset_generation_fields()
     return request.model_dump(exclude=excluded) | {
         "model": model,
         "stream": True,

@@ -87,18 +87,21 @@ orchestrator won't just load it for you.
 
 ### Generation parameters
 
-Besides `model` and `messages`, the request accepts five optional parameters that are forwarded
-to the backend unchanged when you set them (and omitted when you do not):
+Besides `model` and `messages`, the request accepts the optional generation parameters below. The
+gateway forwards supplied values to the indicated backends and omits unset fields.
 
 | Field | Type | Notes |
 | --- | --- | --- |
 | `temperature` | number, 0–2 | Sampling temperature. |
+| `thinking_budget_tokens` | integer, −1 to 2³¹−1 | llama-server only. −1 allows unrestricted thinking, and 0 ends thinking immediately. |
+| `top_p` | finite number, 0–1 | llama-server only. Nucleus sampling threshold. |
+| `top_k` | signed 32-bit integer | llama-server only. Nonpositive values disable top-k filtering. |
 | `max_tokens` | integer > 0 | Generation cap (a runaway guard); no upper bound. |
 | `chat_template_kwargs` | object | llama-server nodes only, e.g. `{"enable_thinking": false}` to switch Gemma-4 thinking off per call. Never sent to LM Studio nodes. |
 | `response_format` | object | e.g. `{"type": "json_object"}` or a `json_schema` format. |
 | `reasoning_effort` | non-empty string | llama-server nodes only, e.g. `"off"` or `"no_think"`. Never sent to LM Studio nodes. |
 
-Invalid values return `400 invalid_request_error`. Other fields (`top_p`, `stop`, …) are still
+Invalid values return `400 invalid_request_error`. Other fields (`stop`, `seed`, …) are still
 ignored. The response exposes the backend's `finish_reason` (`choices[0].finish_reason`, or on the
 final streamed delta), so a generation cut off by `max_tokens` shows `"length"`.
 
@@ -439,6 +442,36 @@ choose the node. Details, including force-release, are in
 
 An API key used both to reserve and to call `/v1/chat/completions` needs a path prefix that
 covers `/v1/node-leases` and `/v1/chat/completions` (a prefix of `/v1/` does).
+
+## Asking the local model from a shell (`llm-ask`)
+
+`llm-ask` sends one plain-text prompt and prints only the answer, with thinking off by default so
+a call costs roughly 800-2000 tokens instead of risking a runaway reasoning loop. It always
+uses `gemma-4-26B-A4B-it` and reads `ORCHESTRATOR_BASE_URL` (default `http://127.0.0.1:8080/v1`)
+and `ORCHESTRATOR_API_KEY`. A bare gateway origin uses the `/v1` API prefix.
+Requests go directly to the gateway and ignore proxy environment variables.
+Run it from a checkout with `uv run llm-ask`.
+
+```bash
+uv run llm-ask "Explain what a mutex is in one sentence"
+uv run llm-ask < question.txt
+{ echo "summarise with citations:"; cat log.txt; } | uv run llm-ask
+uv run llm-ask --think "Find the bug in this algorithm: ..."
+```
+
+The command reads stdin only when you omit the positional prompt and stdin is not a terminal.
+
+The default request uses temperature 0 and a 4096-token cap. With `--think`, the request uses
+a fixed budget of 2048 tokens with temperature 1.0, top_p 0.95, top_k 64, and a 4548-token cap.
+
+Inside a node lease, the wrapper sets `ORCHESTRATOR_BASE_URL`, so nothing else changes:
+`uv run llm-home-lab-run --model gemma-4-26B-A4B-it -- uv run llm-ask "..."`.
+
+Cold loading requires `autoload: true` for the model. On a `503 model_loading` response,
+`llm-ask` follows the gateway retry delay, makes a final check at the 600-second deadline,
+and reports the gateway message if that check still returns `model_loading`.
+Exit code 0 indicates success, and exit code 1 reports an error on stderr.
+The command accepts plain text and prints the answer text.
 
 ## Terminal dashboard (TUI)
 
