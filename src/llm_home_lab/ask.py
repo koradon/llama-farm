@@ -80,7 +80,7 @@ def post_with_retry(
         try:
             response = client.post(url, headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise AskError(f"gateway unreachable: {type(exc).__name__}: {exc}") from exc
+            raise AskError(f"gateway unreachable: {type(exc).__name__}") from exc
         if response.status_code != 503:
             return response
         code, message = _error_info(response)

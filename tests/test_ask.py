@@ -316,6 +316,19 @@ def test_unreachable_gateway():
     assert h.out.getvalue() == ""
 
 
+def test_transport_error_does_not_expose_credentials():
+    key = "test-bearer-secret"
+    base = "http://127.0.0.1:8080/lease/test-lease-secret/v1"
+    error = httpx.LocalProtocolError(f"Invalid Authorization: Bearer {key} for {base}")
+    h = _Harness([error], env={"ORCHESTRATOR_API_KEY": key, "ORCHESTRATOR_BASE_URL": base})
+
+    code = h.invoke("q")
+
+    assert code == EXIT_ERROR
+    assert h.err.getvalue() == "llm-ask: gateway unreachable: LocalProtocolError\n"
+    assert h.out.getvalue() == ""
+
+
 def test_empty_prompt_is_an_error():
     h = _Harness([])
 
