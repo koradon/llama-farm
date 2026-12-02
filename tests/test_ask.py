@@ -124,7 +124,8 @@ def test_removed_options_are_rejected(options):
     assert h.out.getvalue() == ""
 
 
-def test_positional_prompt_does_not_read_an_inherited_pipe():
+@pytest.mark.parametrize("prompt", ["summarize", "-"])
+def test_positional_prompt_does_not_read_an_inherited_pipe(prompt):
     class UnreadablePipe(io.StringIO):
         def read(self, size: int = -1) -> str:
             raise AssertionError("stdin should never be read")
@@ -132,28 +133,25 @@ def test_positional_prompt_does_not_read_an_inherited_pipe():
     h = _Harness([_ok()])
     h.stdin = UnreadablePipe()
 
-    code = h.invoke("summarize")
+    code = h.invoke(prompt)
 
     assert code == 0
-    assert h.body["messages"] == [{"role": "user", "content": "summarize"}]
+    assert h.body["messages"] == [{"role": "user", "content": prompt}]
 
 
-def test_stdin_is_appended_after_explicit_marker():
-    h = _Harness([_ok()], stdin="file body\n")
+def test_second_positional_argument_is_rejected():
+    h = _Harness([], stdin="file body\n")
 
     code = h.invoke("--think", "summarize:", "-")
 
-    assert code == 0
-    assert h.body["messages"] == [
-        {"role": "user", "content": "summarize:\n\nfile body\n"},
-    ]
+    assert code == EXIT_USAGE
+    assert h.requests == []
 
 
-@pytest.mark.parametrize("argv", [(), ("-",)])
-def test_stdin_alone_is_the_prompt(argv):
+def test_stdin_alone_is_the_prompt():
     h = _Harness([_ok()], stdin="only stdin")
 
-    code = h.invoke(*argv)
+    code = h.invoke()
 
     assert code == 0
     assert h.body["messages"] == [{"role": "user", "content": "only stdin"}]
@@ -265,18 +263,27 @@ def test_other_503_responses_are_not_retried(error_code):
     assert h.err.getvalue() == "llm-ask: HTTP 503: unavailable\n"
 
 
-def test_retry_window_exhausted():
-    loading = _error(503, "model_loading", "loading", retry_after="31")
-    h = _Harness([loading] * 20)
+@pytest.mark.parametrize("ready", [True, False])
+def test_final_loading_check_at_deadline(ready):
+    loading = _error(503, "model_loading", "initial loading state", retry_after="31")
+    final = (
+        _ok("ready") if ready else _error(503, "model_loading", "still loading", retry_after="31")
+    )
+    h = _Harness([loading] * 20 + [final])
 
     code = h.invoke("q")
 
-    assert code == EXIT_ERROR
-    assert len(h.requests) == 20
+    assert len(h.requests) == 21
     assert h.sleeps == [31] * 19 + [11]
     assert h.now == 600
-    assert h.out.getvalue() == ""
-    assert h.err.getvalue() == "llm-ask: model still loading after 600s: loading\n"
+    if ready:
+        assert code == 0
+        assert h.out.getvalue() == "ready\n"
+        assert h.err.getvalue() == ""
+    else:
+        assert code == EXIT_ERROR
+        assert h.out.getvalue() == ""
+        assert h.err.getvalue() == "llm-ask: model still loading after 600s: still loading\n"
 
 
 def test_http_error_shows_body_message():

@@ -452,12 +452,11 @@ Do not install it with `uv tool` or `pipx`; run it from a checkout with `uv run 
 ```bash
 uv run llm-ask "Explain what a mutex is in one sentence"
 uv run llm-ask < question.txt
-uv run llm-ask "Translate to German:" - < note.txt
+{ echo "summarise with citations:"; cat log.txt; } | uv run llm-ask
 uv run llm-ask --think "Find the bug in this algorithm: ..."
 ```
 
-A positional prompt takes precedence over piped input. Add `-` after a positional instruction
-to append stdin after a blank line, or use `-` by itself to read the entire prompt from stdin.
+The command reads stdin only when you omit the positional prompt and stdin is not a terminal.
 
 The default request uses temperature 0 and a 4096-token cap. With `--think`, the request uses
 a fixed budget of 2048 tokens with temperature 1.0, top_p 0.95, top_k 64, and a 4548-token cap.
@@ -466,9 +465,10 @@ Inside a node lease, the wrapper sets `ORCHESTRATOR_BASE_URL`, so nothing else c
 `uv run llm-home-lab-run --model gemma-4-26B-A4B-it -- uv run llm-ask "..."`.
 
 Cold loading requires `autoload: true` for the model. On a `503 model_loading` response,
-`llm-ask` follows the gateway retry delay and gives up if the model is still loading when the
-600-second window ends. Exit code 0 indicates success, and exit code 1 reports an error on
-stderr. The command accepts plain text and prints the answer text.
+`llm-ask` follows the gateway retry delay, makes a final check at the 600-second deadline,
+and reports the gateway message if that check still returns `model_loading`.
+Exit code 0 indicates success, and exit code 1 reports an error on stderr.
+The command accepts plain text and prints the answer text.
 
 ## Terminal dashboard (TUI)
 

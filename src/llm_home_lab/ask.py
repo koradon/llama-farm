@@ -36,10 +36,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Send one prompt to the local model and print only the answer text. "
         "Thinking is off by default. Endpoint: ORCHESTRATOR_BASE_URL, key: ORCHESTRATOR_API_KEY.",
     )
-    parser.add_argument("prompt", nargs="?", help="prompt text or - to read stdin")
-    parser.add_argument(
-        "stdin_marker", nargs="?", choices=("-",), metavar="-", help="append stdin to the prompt"
-    )
+    parser.add_argument("prompt", nargs="?", help="prompt text (defaults to piped stdin)")
     parser.add_argument("--think", action="store_true", help="enable thinking with a fixed budget")
     return parser
 
@@ -93,8 +90,6 @@ def post_with_retry(
         if remaining <= 0:
             break
         sleep(min(int(response.headers["Retry-After"]), remaining))
-        if clock() >= deadline:
-            break
     raise AskError(f"model still loading after {LOADING_WINDOW_S:g}s: {message}".rstrip(": "))
 
 
@@ -118,17 +113,13 @@ def run(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     try:
-        args = _parser().parse_intermixed_args(list(argv))
+        args = _parser().parse_args(list(argv))
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
 
     prompt = args.prompt or ""
-    if args.prompt == "-" or (args.prompt is None and not stdin.isatty()):
+    if args.prompt is None and not stdin.isatty():
         prompt = stdin.read()
-    elif args.stdin_marker == "-":
-        piped = stdin.read()
-        if piped:
-            prompt = f"{prompt}\n\n{piped}"
 
     try:
         if not prompt.strip():
