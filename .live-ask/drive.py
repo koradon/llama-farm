@@ -16,12 +16,17 @@ model = "gemma-4-26B-A4B-it"
 other = "lmstudio-disposable"
 key = "fixture-only-key"
 mode = sys.argv[1]
-env = {"PATH": str(root / ".venv/bin") + ":/usr/bin:/bin", "HOME": str(scratch),
-       "PYTHONDONTWRITEBYTECODE": "1", "LANG": "en_US.UTF-8"}
+env = {
+    "PATH": str(root / ".venv/bin") + ":/usr/bin:/bin",
+    "HOME": str(scratch),
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "LANG": "en_US.UTF-8",
+}
 received = []
 state = "loading" if mode == "deadline" else "loaded"
 load_started = threading.Event()
 answer = "A mutex limits access to one holder at a time."
+
 
 class Backend(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -61,24 +66,41 @@ class Backend(BaseHTTPRequestHandler):
             {"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]},
             {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 12}},
         ]
-        self.send("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) +
-                  "data: [DONE]\n\n", content_type="text/event-stream")
+        self.send(
+            "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
+            content_type="text/event-stream",
+        )
+
 
 def emit(label, value):
     print(label, json.dumps(value, ensure_ascii=False), flush=True)
 
+
 def result(proc):
     return {"exit": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
+
 def run(base, args=(), input="", api_key=key, timeout=15):
-    return sp.run(["llm-ask", *args], env=env | {
-        "ORCHESTRATOR_BASE_URL": base, "ORCHESTRATOR_API_KEY": api_key,
-        "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "",
-        "OPENAI_MODEL": "different-model",
-    }, input=input, text=True, capture_output=True, timeout=timeout)
+    return sp.run(
+        ["llm-ask", *args],
+        env=env
+        | {
+            "ORCHESTRATOR_BASE_URL": base,
+            "ORCHESTRATOR_API_KEY": api_key,
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "NO_PROXY": "",
+            "OPENAI_MODEL": "different-model",
+        },
+        input=input,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
 
 def ok(proc):
     assert result(proc) == {"exit": 0, "stdout": answer + "\n", "stderr": ""}, result(proc)
+
 
 @contextlib.contextmanager
 def product():
@@ -87,21 +109,43 @@ def product():
         port = reserve.getsockname()[1]
     gateway = f"http://127.0.0.1:{port}"
     keys = scratch / f"{mode}-keys.json"
-    keys.write_text(json.dumps({"clients": [{"client_id": "live-fixture",
-        "allowed_path_prefixes": ["/"], "keys": [{"key": key, "expires_at": None}]}]}))
-    with ThreadingHTTPServer(("127.0.0.1", 0), Backend) as node, (
-        scratch / f"{mode}-gateway.log").open("w+") as log:
+    keys.write_text(
+        json.dumps(
+            {
+                "clients": [
+                    {
+                        "client_id": "live-fixture",
+                        "allowed_path_prefixes": ["/"],
+                        "keys": [{"key": key, "expires_at": None}],
+                    }
+                ]
+            }
+        )
+    )
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Backend) as node,
+        (scratch / f"{mode}-gateway.log").open("w+") as log,
+    ):
         threading.Thread(target=node.serve_forever, daemon=True).start()
-        proc = sp.Popen(["llm-home-lab"], env=env | {
-            "ORCHESTRATOR_HOST": "127.0.0.1", "ORCHESTRATOR_PORT": str(port),
-            "ORCHESTRATOR_API_KEYS_FILE": str(keys),
-            "ORCHESTRATOR_HOST_REGISTRY_DB_PATH": str(scratch / f"{mode}.db"),
-            "ORCHESTRATOR_LEASE_MIN_ACTIVE_NODES": "0",
-            "ORCHESTRATOR_LMS_BINARY_PATH": str(scratch / "disabled-lms"),
-        }, cwd=scratch, stdout=log, stderr=sp.STDOUT)
+        proc = sp.Popen(
+            ["llm-home-lab"],
+            env=env
+            | {
+                "ORCHESTRATOR_HOST": "127.0.0.1",
+                "ORCHESTRATOR_PORT": str(port),
+                "ORCHESTRATOR_API_KEYS_FILE": str(keys),
+                "ORCHESTRATOR_HOST_REGISTRY_DB_PATH": str(scratch / f"{mode}.db"),
+                "ORCHESTRATOR_LEASE_MIN_ACTIVE_NODES": "0",
+                "ORCHESTRATOR_LMS_BINARY_PATH": str(scratch / "disabled-lms"),
+            },
+            cwd=scratch,
+            stdout=log,
+            stderr=sp.STDOUT,
+        )
         try:
             with httpx.Client(
-                base_url=gateway, trust_env=False,
+                base_url=gateway,
+                trust_env=False,
                 headers={"Authorization": f"Bearer {key}"},
             ) as client:
                 for _ in range(100):
@@ -109,7 +153,7 @@ def product():
                         if client.get("/health/live").is_success:
                             break
                     except httpx.ConnectError:
-                        time.sleep(.1)
+                        time.sleep(0.1)
                 else:
                     log.seek(0)
                     raise RuntimeError(log.read())
@@ -119,41 +163,59 @@ def product():
             proc.wait(timeout=10)
             node.shutdown()
 
+
 with product() as (base, api, node_url, log):
+
     def register(host, backend, name, **options):
-        resp = api.post("/v1/nodes/register", json={"host_id": host, "backend_type": backend,
-            "context_window": 8192, "max_concurrent_requests": 2, "allowed_models": [name],
-            "base_url": node_url, **options})
+        resp = api.post(
+            "/v1/nodes/register",
+            json={
+                "host_id": host,
+                "backend_type": backend,
+                "context_window": 8192,
+                "max_concurrent_requests": 2,
+                "allowed_models": [name],
+                "base_url": node_url,
+                **options,
+            },
+        )
         assert resp.status_code == 200, resp.text
 
     messages = [{"role": "user", "content": "What is a mutex?"}]
     request = {"model": model, "messages": messages}
-    register("router", "llamaserver", model, swap_mode="router",
-             model_limits={model: {"autoload": True}})
+    register(
+        "router", "llamaserver", model, swap_mode="router", model_limits={model: {"autoload": True}}
+    )
     assert api.get("/health/ready").is_success
     if mode == "deadline":
         probe = api.post("/v1/chat/completions", json=request)
         assert probe.json()["error"]["code"] == "model_loading", probe.text
-        emit("Persistent loading response", {
-            "status": probe.status_code,
-            "retry_after": probe.headers["Retry-After"],
-            "body": probe.json(),
-        })
+        emit(
+            "Persistent loading response",
+            {
+                "status": probe.status_code,
+                "retry_after": probe.headers["Retry-After"],
+                "body": probe.json(),
+            },
+        )
         start = time.monotonic()
         proc = run(base, ("Wait for model",), timeout=625)
         elapsed = time.monotonic() - start
         log.seek(0)
         attempts = sum(
-            "POST /v1/chat/completions HTTP/1.1" in line and "503" in line
-            for line in log
+            "POST /v1/chat/completions HTTP/1.1" in line and "503" in line for line in log
         )
-        emit("llm-ask after persistent loading", result(proc) | {
-            "elapsed_s": round(elapsed, 2), "cli_503_responses": attempts - 1,
-        })
+        emit(
+            "llm-ask after persistent loading",
+            result(proc)
+            | {
+                "elapsed_s": round(elapsed, 2),
+                "cli_503_responses": attempts - 1,
+            },
+        )
         assert 599.5 <= elapsed <= 620 and attempts > 2
         assert (
-            proc.returncode == 1 and not proc.stdout
-            and "still loading after 600s" in proc.stderr
+            proc.returncode == 1 and not proc.stdout and "still loading after 600s" in proc.stderr
         )
         sys.exit(0)
 
@@ -161,30 +223,51 @@ with product() as (base, api, node_url, log):
     emit("llm-ask positional prompt with inherited stdin and proxy settings", result(proc))
     emit("llama-server request", received[-1])
     ok(proc)
-    assert received[-1] == request | {"stream": True, "stream_options": {"include_usage": True},
-          "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": 4096}
+    assert received[-1] == request | {
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0,
+        "max_tokens": 4096,
+    }
 
     prompt = "Wyjaśnij mutex.\nUżyj jednego zdania.\n"
     proc = run(base + "/v1", ("--think",), input=prompt)
     emit("llm-ask --think with piped input", result(proc))
     emit("llama-server request", received[-1])
     ok(proc)
-    controls = {"thinking_budget_tokens": 2048, "temperature": 1.0, "top_p": .95,
-                "top_k": 64, "max_tokens": 4548}
-    assert received[-1] == {"model": model, "messages": [{"role": "user", "content": prompt}],
-        "stream": True, "stream_options": {"include_usage": True}, **controls}
+    controls = {
+        "thinking_budget_tokens": 2048,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "max_tokens": 4548,
+    }
+    assert received[-1] == {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **controls,
+    }
 
     count = len(received)
-    for args, data in [(("--think", "--temperature", "0", "test"), ""),
-                       (("--model", other, "test"), ""), ((), "  \n"), (("first", "second"), "")]:
+    for args, data in [
+        (("--think", "--temperature", "0", "test"), ""),
+        (("--model", other, "test"), ""),
+        ((), "  \n"),
+        (("first", "second"), ""),
+    ]:
         proc = run(base, args, data)
         emit(f"Rejected input {args!r}", result(proc))
         assert proc.returncode and not proc.stdout and len(received) == count
     proc = run(base, ("hello",), api_key="wrong-fixture-key")
     emit("llm-ask with wrong bearer key", result(proc))
     assert (
-        proc.returncode == 1 and not proc.stdout
-        and "HTTP 401" in proc.stderr and len(received) == count
+        proc.returncode == 1
+        and not proc.stdout
+        and "HTTP 401" in proc.stderr
+        and len(received) == count
     )
 
     answer_original = answer
@@ -195,10 +278,12 @@ with product() as (base, api, node_url, log):
     answer = answer_original
 
     state = "unloaded"
+
     def ready():
         if load_started.wait(10):
-            time.sleep(.3)
+            time.sleep(0.3)
             globals()["state"] = "loaded"
+
     thread = threading.Thread(target=ready, daemon=True)
     thread.start()
     start = time.monotonic()
@@ -209,25 +294,34 @@ with product() as (base, api, node_url, log):
     assert load_started.is_set() and 4.9 <= elapsed <= 12
     log.seek(0)
     cold = [
-        line.strip().split('"')[1:3]
-        for line in log
-        if "POST /v1/chat/completions HTTP/" in line
+        line.strip().split('"')[1:3] for line in log if "POST /v1/chat/completions HTTP/" in line
     ]
     emit("Gateway status sequence around cold load", cold[-2:])
     assert "503" in cold[-2][1] and "200" in cold[-1][1]
 
-    proc = sp.run(["llm-home-lab-run", "--node", "router", "--", "llm-ask", "Inside a lease"],
+    proc = sp.run(
+        ["llm-home-lab-run", "--node", "router", "--", "llm-ask", "Inside a lease"],
         env=env | {"ORCHESTRATOR_BASE_URL": base, "ORCHESTRATOR_API_KEY": key},
-        text=True, capture_output=True, timeout=20)
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
     emit("llm-home-lab-run --node router -- llm-ask", result(proc))
     assert proc.returncode == 0 and proc.stdout == answer + "\n", result(proc)
     node = api.get("/v1/nodes").json()["nodes"][0]
     assert not node.get("lease"), node
 
     count = len(received)
-    for invalid in [{"thinking_budget_tokens": False}, {"top_p": True}, {"top_k": True},
-                    {"thinking_budget_tokens": -2}, {"top_p": 1.01}, {"top_p": "NaN"},
-                    {"top_k": 2**31}, {"max_tokens": 0}]:
+    for invalid in [
+        {"thinking_budget_tokens": False},
+        {"top_p": True},
+        {"top_k": True},
+        {"thinking_budget_tokens": -2},
+        {"top_p": 1.01},
+        {"top_p": "NaN"},
+        {"top_k": 2**31},
+        {"max_tokens": 0},
+    ]:
         resp = api.post("/v1/chat/completions", json=request | invalid)
         emit(f"HTTP validation {invalid}", {"status": resp.status_code, "body": resp.json()})
         assert resp.status_code == 400 and resp.json()["error"]["type"] == "invalid_request_error"
@@ -242,18 +336,36 @@ with product() as (base, api, node_url, log):
     register("lm", "lmstudio", other)
     standard = {"temperature": 1.0, "max_tokens": 4548, "response_format": {"type": "json_object"}}
     for streaming in (False, True):
-        resp = api.post("/v1/chat/completions", json=request | controls | standard | {
-            "stream": streaming, "model": other, "reasoning_effort": "off",
-            "chat_template_kwargs": {"enable_thinking": False}})
+        resp = api.post(
+            "/v1/chat/completions",
+            json=request
+            | controls
+            | standard
+            | {
+                "stream": streaming,
+                "model": other,
+                "reasoning_effort": "off",
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
         emit(f"LM Studio request, client stream={streaming}", received[-1])
         assert resp.status_code == 200, resp.text
-        assert received[-1] == {"model": other, "messages": messages, "stream": True,
-                               "stream_options": {"include_usage": True}, **standard}
-    resp = api.post("/v1/chat/completions", json=request | {
-        "thinking_budget_tokens": None, "top_p": None, "top_k": None})
+        assert received[-1] == {
+            "model": other,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            **standard,
+        }
+    resp = api.post(
+        "/v1/chat/completions",
+        json=request | {"thinking_budget_tokens": None, "top_p": None, "top_k": None},
+    )
     emit("llama-server request with unset or null controls", received[-1])
-    assert resp.status_code == 200 and received[-1] == request | {"stream": True,
-        "stream_options": {"include_usage": True}}
+    assert resp.status_code == 200 and received[-1] == request | {
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
 
     api.delete("/v1/nodes/router").raise_for_status()
     api.delete("/v1/nodes/lm").raise_for_status()
