@@ -22,7 +22,7 @@ completions plus a stdio MCP server that wraps existing diagnostic endpoints (`/
 - `client` is taken from the `X-Client` request header when present; otherwise a short form of
   `User-Agent` (product token before `/`).
 - Query parameters: `limit` (default 50, capped at buffer size), optional `model`, `client`, and
-  `max_age_s` filters. Same auth scope as `GET /v1/nodes`.
+  `max_age_s` (1 to 31536000 seconds; larger values return 400) filters. Same auth scope as `GET /v1/nodes`.
 - Recording happens at the same lifecycle points as completion metrics: non-streaming responses,
   streaming bodies (including failures and client disconnect), and routing/backend failures before
   a response is returned (excluding streams handed off to SSE).

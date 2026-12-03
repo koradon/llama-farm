@@ -41,6 +41,7 @@ from llm_home_lab.leases.models import (
 )
 from llm_home_lab.leases.path import rewrite_lease_path
 from llm_home_lab.observability.activity_log import (
+    MAX_ACTIVITY_AGE_S,
     ActivityLog,
     ActivityStatus,
     client_label_from_headers,
@@ -1161,11 +1162,14 @@ def create_app(
             )
         if limit > activity_log.max_entries:
             limit = activity_log.max_entries
-        max_age = None if max_age_s is None else timedelta(seconds=max_age_s)
-        if max_age_s is not None and max_age_s < 1:
+        if max_age_s is not None and not 1 <= max_age_s <= MAX_ACTIVITY_AGE_S:
             return _error_response(
-                400, "max_age_s must be >= 1", "invalid_request_error", "invalid_request"
+                400,
+                f"max_age_s must be between 1 and {MAX_ACTIVITY_AGE_S}",
+                "invalid_request_error",
+                "invalid_request",
             )
+        max_age = None if max_age_s is None else timedelta(seconds=max_age_s)
         at = _health_now()
         records = activity_log.recent(
             limit=limit,

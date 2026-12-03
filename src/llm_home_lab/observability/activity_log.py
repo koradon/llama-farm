@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 DEFAULT_ACTIVITY_BUFFER_SIZE = 500
+MAX_ACTIVITY_AGE_S = 31_536_000
 
 ActivityStatus = Literal["completed", "failed", "loading"]
 

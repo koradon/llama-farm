@@ -12,6 +12,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from llm_home_lab.mcp.gateway_client import GatewayClient, fleet_status_json
+from llm_home_lab.observability.activity_log import MAX_ACTIVITY_AGE_S
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,11 @@ async def _list_tools(
                         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
                         "model": {"type": "string"},
                         "client": {"type": "string"},
-                        "max_age_s": {"type": "integer", "minimum": 1},
+                        "max_age_s": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_ACTIVITY_AGE_S,
+                        },
                     },
                     "additionalProperties": False,
                 },

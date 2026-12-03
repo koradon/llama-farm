@@ -259,3 +259,21 @@ def test_failing_stream_records_exactly_one_failed_row():
 
     activity = client.get("/v1/activity").json()["activity"]
     assert [entry["status"] for entry in activity] == ["failed"]
+
+
+@pytest.mark.parametrize("max_age_s", [0, 31_536_001, 10**16])
+def test_activity_rejects_out_of_range_max_age(activity_app, max_age_s):
+    client, _ = activity_app
+
+    response = client.get("/v1/activity", params={"max_age_s": max_age_s})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_activity_accepts_largest_max_age(activity_app):
+    client, _ = activity_app
+
+    response = client.get("/v1/activity", params={"max_age_s": 31_536_000})
+
+    assert response.status_code == 200
