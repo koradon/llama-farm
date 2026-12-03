@@ -124,7 +124,7 @@ def compact_fleet_status(payload: Mapping[str, Any]) -> dict[str, Any]:
                 model_states[model_id] = entry.get("state")
                 if entry.get("state") in ("loaded", "sleeping"):
                     loaded_models.append(model_id)
-        elif raw.get("allowed_models"):
+        elif raw.get("swap_mode") != "router" and raw.get("allowed_models"):
             allowed = raw.get("allowed_models")
             if isinstance(allowed, list) and len(allowed) == 1:
                 loaded_models = [str(allowed[0])]

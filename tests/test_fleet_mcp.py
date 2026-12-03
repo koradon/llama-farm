@@ -225,3 +225,23 @@ def test_compact_fleet_status_lists_only_servable_router_models_as_loaded():
         "stale": "unknown",
         "idle": "unloaded",
     }
+
+
+def test_compact_fleet_status_does_not_guess_loaded_model_for_unprobed_router_host():
+    summary = compact_fleet_status(
+        {
+            "nodes": [
+                {
+                    "host_id": "mini-1",
+                    "status": "online",
+                    "swap_mode": "router",
+                    "allowed_models": ["gemma"],
+                    "models": None,
+                }
+            ],
+            "alerts": [],
+        }
+    )
+
+    assert summary["nodes"][0]["loaded_models"] == []
+    assert summary["nodes"][0]["model_states"] == {}
