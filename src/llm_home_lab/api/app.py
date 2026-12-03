@@ -1148,7 +1148,7 @@ def create_app(
             ]
         }
 
-    @app.get("/v1/activity")
+    @app.get("/v1/activity", response_model=None)
     async def list_activity(
         limit: int = 50,
         model: str | None = None,
@@ -1213,7 +1213,13 @@ def create_app(
             user_agent=http_request.headers.get("user-agent"),
         )
 
+        activity_recorded = False
+
         def _record_activity(status: ActivityStatus, *, node: str | None) -> None:
+            nonlocal activity_recorded
+            if activity_recorded:
+                return
+            activity_recorded = True
             activity_log.record(
                 at=datetime.now(UTC),
                 model=request.model,
@@ -1224,19 +1230,16 @@ def create_app(
             )
 
         activity_node_holder: dict[str, str | None] = {"node": None}
-        stream_handoff_holder: dict[str, bool] = {"handoff": False}
         try:
             return await _chat_completions_inner(
                 request,
                 response,
                 http_request,
                 activity_node_holder,
-                stream_handoff_holder,
                 lambda status: _record_activity(status, node=activity_node_holder["node"]),
             )
         except BaseException:
-            if not stream_handoff_holder["handoff"]:
-                _record_activity("failed", node=activity_node_holder["node"])
+            _record_activity("failed", node=activity_node_holder["node"])
             raise
 
     async def _chat_completions_inner(
@@ -1244,14 +1247,10 @@ def create_app(
         response: Response,
         http_request: Request,
         activity_node_holder: dict[str, str | None],
-        stream_handoff_holder: dict[str, bool],
         record_activity: Callable[[ActivityStatus], None],
     ) -> StreamingResponse | dict[str, object]:
         def _set_activity_node(node_id: str) -> None:
             activity_node_holder["node"] = node_id
-
-        def _mark_stream_handoff() -> None:
-            stream_handoff_holder["handoff"] = True
 
         now = _health_now()
         lease_now = _lease_now()
@@ -1499,6 +1498,11 @@ def create_app(
             raise NoAvailableBackendError("no healthy backend available for model trial")
 
         if request.stream:
+
+            def _release_stream_slot() -> None:
+                _release_model_slot(reserved_host, request.model)
+                record_activity("failed")
+
             chunks = SlotStream(
                 _stream_chunks(
                     backend,
@@ -1511,7 +1515,7 @@ def create_app(
                     health_clock=health_clock,
                     on_activity_finish=record_activity,
                 ),
-                lambda: _release_model_slot(reserved_host, request.model),
+                _release_stream_slot,
             )
             if is_router_host:
                 try:
@@ -1542,7 +1546,6 @@ def create_app(
                     raise
             if failover_in_play:
                 metrics_registry.record_failover_outcome(True, datetime.now(UTC))
-            _mark_stream_handoff()
             return SlotStreamingResponse(
                 chunks,
                 media_type="text/event-stream",
@@ -1613,7 +1616,7 @@ def create_app(
                 )
 
             response.headers["X-Backend-Id"] = decision.backend_id
-            record_activity("completed")
+            record_activity("completed" if is_healthy_completion else "failed")
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex}",
                 "object": "chat.completion",
@@ -1705,14 +1708,10 @@ async def _stream_chunks(
     usage: dict[str, int] | None = None
     saw_content = False
     last_finish_reason: str | None = None
-    activity_recorded = False
 
     def _finish_activity(status: ActivityStatus) -> None:
-        nonlocal activity_recorded
-        if on_activity_finish is None or activity_recorded:
-            return
-        activity_recorded = True
-        on_activity_finish(status)
+        if on_activity_finish is not None:
+            on_activity_finish(status)
 
     stream_start = time.perf_counter()
     try:
@@ -1791,7 +1790,5 @@ async def _stream_chunks(
         _finish_activity("completed" if is_healthy_completion else "failed")
         yield "data: [DONE]\n\n"
     finally:
-        if not activity_recorded:
-            _finish_activity("failed")
         if router_mode and health_monitor.has_model_trial(backend_id, request.model):
             health_monitor.release_model_trial(backend_id, request.model)

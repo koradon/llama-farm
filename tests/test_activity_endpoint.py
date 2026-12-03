@@ -5,7 +5,12 @@ from fastapi.testclient import TestClient
 from registry_test_helpers import inert_external_load_probe, new_registry_db_path
 
 from llm_home_lab.api.app import create_app
-from llm_home_lab.backends.base import BackendChunk, BackendResponse, BackendTimeoutError
+from llm_home_lab.backends.base import (
+    BackendChunk,
+    BackendConnectionError,
+    BackendResponse,
+    BackendTimeoutError,
+)
 from llm_home_lab.health.monitor import HealthMonitor
 from llm_home_lab.observability.activity_log import ActivityLog
 from llm_home_lab.observability.alerts import AlertEvaluator
@@ -175,3 +180,82 @@ def test_failed_completion_records_failed_status(activity_app):
 
     assert activity["activity"][0]["status"] == "failed"
     assert activity["activity"][0]["client"] == "bench"
+
+
+def _client_for(backend) -> TestClient:
+    registry = HostRegistry(new_registry_db_path())
+    registry.register(
+        backend.backend_id,
+        HostCapabilities(backend_type="fake", context_window=8192, base_url="unused"),
+        HostCapacity(max_concurrent_requests=10),
+        at=datetime.now(UTC),
+    )
+    app = create_app(
+        registry=registry,
+        router=_FLAT_ROUTER,
+        health_monitor=HealthMonitor(),
+        scheduling_queue=SchedulingQueue(),
+        backend_factories={"fake": lambda caps, b=backend: b},
+        metrics_registry=MetricsRegistry(),
+        alert_evaluator=AlertEvaluator([]),
+        key_store=_permissive_key_store(),
+        external_load_probe=inert_external_load_probe(),
+        activity_log=ActivityLog(max_entries=10),
+    )
+    return TestClient(app, headers=AUTH_HEADERS)
+
+
+def test_degenerate_non_stream_completion_records_failed():
+    class EmptyBackend(FakeBackend):
+        async def complete(self, request):
+            return BackendResponse(
+                model=request.model,
+                content="",
+                finish_reason="stop",
+                prompt_tokens=5,
+                completion_tokens=0,
+            )
+
+    client = _client_for(EmptyBackend())
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={"model": "gemma", "messages": [{"role": "user", "content": "z"}]},
+    )
+
+    assert response.status_code == 200
+    activity = client.get("/v1/activity").json()["activity"]
+    assert [entry["status"] for entry in activity] == ["failed"]
+
+
+def test_stream_completion_records_one_completed_row(activity_app):
+    client, _ = activity_app
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={"model": "gemma", "messages": [{"role": "user", "content": "z"}], "stream": True},
+    )
+
+    assert response.status_code == 200
+    activity = client.get("/v1/activity").json()["activity"]
+    assert [entry["status"] for entry in activity] == ["completed"]
+
+
+def test_failing_stream_records_exactly_one_failed_row():
+    class BrokenStreamBackend(FakeBackend):
+        async def stream(self, request):
+            raise BackendConnectionError("connection refused")
+            yield BackendChunk(content="", finish_reason=None)
+
+    client = _client_for(BrokenStreamBackend())
+
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={"model": "gemma", "messages": [{"role": "user", "content": "z"}], "stream": True},
+        ) as response:
+            list(response.iter_text())
+
+    activity = client.get("/v1/activity").json()["activity"]
+    assert [entry["status"] for entry in activity] == ["failed"]

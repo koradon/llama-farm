@@ -115,7 +115,7 @@ def compact_fleet_status(payload: Mapping[str, Any]) -> dict[str, Any]:
         loaded_models: list[str] = []
         if isinstance(models, list):
             for entry in models:
-                if isinstance(entry, dict) and entry.get("state") not in (None, "unloaded"):
+                if isinstance(entry, dict) and entry.get("state") in ("loaded", "sleeping"):
                     model_id = entry.get("id")
                     if isinstance(model_id, str):
                         loaded_models.append(model_id)

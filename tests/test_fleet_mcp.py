@@ -193,3 +193,27 @@ def test_compact_fleet_status_summarizes_nodes():
     assert summary["nodes"][0]["lease_holder"] == "bench"
     assert summary["alerts_firing"] == 1
     assert summary["capacity_by_model"]["gemma"] == 4
+
+
+def test_compact_fleet_status_lists_only_servable_router_models_as_loaded():
+    summary = compact_fleet_status(
+        {
+            "nodes": [
+                {
+                    "host_id": "mini-1",
+                    "status": "online",
+                    "models": [
+                        {"id": "gemma", "state": "loaded"},
+                        {"id": "qwen", "state": "sleeping"},
+                        {"id": "swapping", "state": "loading"},
+                        {"id": "broken", "state": "failed"},
+                        {"id": "stale", "state": "unknown"},
+                        {"id": "idle", "state": "unloaded"},
+                    ],
+                }
+            ],
+            "alerts": [],
+        }
+    )
+
+    assert summary["nodes"][0]["loaded_models"] == ["gemma", "qwen"]
