@@ -1238,6 +1238,9 @@ def create_app(
                 activity_node_holder,
                 lambda status: _record_activity(status, node=activity_node_holder["node"]),
             )
+        except ModelLoadingError:
+            _record_activity("loading", node=activity_node_holder["node"])
+            raise
         except BaseException:
             _record_activity("failed", node=activity_node_holder["node"])
             raise
@@ -1760,7 +1763,9 @@ async def _stream_chunks(
                     health_monitor.record_model_probe(
                         backend_id, request.model, healthy=False, at=_health_now()
                     )
-            _finish_activity("failed")
+            _finish_activity(
+                "loading" if router_mode and _is_loading_response_error(exc) else "failed"
+            )
             raise
 
         stream_latency_ms = (time.perf_counter() - stream_start) * 1000

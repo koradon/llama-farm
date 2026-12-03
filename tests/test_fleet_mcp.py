@@ -217,3 +217,11 @@ def test_compact_fleet_status_lists_only_servable_router_models_as_loaded():
     )
 
     assert summary["nodes"][0]["loaded_models"] == ["gemma", "qwen"]
+    assert summary["nodes"][0]["model_states"] == {
+        "gemma": "loaded",
+        "qwen": "sleeping",
+        "swapping": "loading",
+        "broken": "failed",
+        "stale": "unknown",
+        "idle": "unloaded",
+    }

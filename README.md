@@ -402,7 +402,7 @@ it runs; register more hosts if you need to run many long generations at once.
 - `GET /v1/capacity` — configured node-level `max_concurrent_requests` summed across online hosts. Pass
   `?model=<name>` to return the effective capacity for that model only, across online, unleased
   hosts that can serve it.
-- `GET /v1/activity` — recent completed or failed chat completions from an in-memory ring buffer
+- `GET /v1/activity` — recent completed, failed, or loading chat completions from an in-memory ring buffer
   (`limit`, optional `model`, `client`, `max_age_s`). Clients should set `X-Client` (for example
   `llm-ask`) so operators can tell workers apart.
 - `POST /v1/node-leases`, `POST /v1/node-leases/heartbeat`, `DELETE /v1/node-leases`,

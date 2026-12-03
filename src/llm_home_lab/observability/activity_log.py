@@ -6,7 +6,7 @@ from typing import Literal
 
 DEFAULT_ACTIVITY_BUFFER_SIZE = 500
 
-ActivityStatus = Literal["completed", "failed"]
+ActivityStatus = Literal["completed", "failed", "loading"]
 
 
 @dataclass(frozen=True, slots=True)

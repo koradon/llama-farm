@@ -25,14 +25,17 @@ async def _list_tools(
                 name="fleet_status",
                 description=(
                     "Compact fleet snapshot: per-node online/offline, loaded models, "
-                    "in_flight_by_model, lease holder, recent failures, per-model capacity, "
+                    "per-model state, in_flight_by_model, lease holder, recent failures, "
+                    "per-model capacity, "
                     "and firing /v1/alerts."
                 ),
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             ),
             types.Tool(
                 name="recent_activity",
-                description="Recent completed or failed chat completions from GET /v1/activity.",
+                description=(
+                    "Recent completed, failed, or loading chat completions from GET /v1/activity."
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {

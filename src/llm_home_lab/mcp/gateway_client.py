@@ -113,12 +113,17 @@ def compact_fleet_status(payload: Mapping[str, Any]) -> dict[str, Any]:
         health = health_raw if isinstance(health_raw, dict) else {}
         models = raw.get("models")
         loaded_models: list[str] = []
+        model_states: dict[str, Any] = {}
         if isinstance(models, list):
             for entry in models:
-                if isinstance(entry, dict) and entry.get("state") in ("loaded", "sleeping"):
-                    model_id = entry.get("id")
-                    if isinstance(model_id, str):
-                        loaded_models.append(model_id)
+                if not isinstance(entry, dict):
+                    continue
+                model_id = entry.get("id")
+                if not isinstance(model_id, str):
+                    continue
+                model_states[model_id] = entry.get("state")
+                if entry.get("state") in ("loaded", "sleeping"):
+                    loaded_models.append(model_id)
         elif raw.get("allowed_models"):
             allowed = raw.get("allowed_models")
             if isinstance(allowed, list) and len(allowed) == 1:
@@ -129,6 +134,7 @@ def compact_fleet_status(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "host_id": host_id,
                 "status": raw.get("status"),
                 "loaded_models": loaded_models,
+                "model_states": model_states,
                 "in_flight": raw.get("in_flight"),
                 "in_flight_by_model": raw.get("in_flight_by_model"),
                 "lease_holder": holder,

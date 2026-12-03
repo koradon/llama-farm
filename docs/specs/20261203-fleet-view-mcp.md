@@ -14,10 +14,11 @@ completions plus a stdio MCP server that wraps existing diagnostic endpoints (`/
 
 ### `GET /v1/activity`
 
-- Returns the most recent *N* completed or failed `/v1/chat/completions` outcomes from an
+- Returns the most recent *N* completed, failed, or loading `/v1/chat/completions` outcomes from an
   in-memory ring buffer (default capacity 500, overridable via `ORCHESTRATOR_ACTIVITY_BUFFER_SIZE`).
 - Each entry includes: `at` (ISO timestamp), `model`, `node` (backend id, or `null` when dispatch
-  never selected a host), `duration_ms`, `status` (`completed` | `failed`), and `client`.
+  never selected a host), `duration_ms`, `status` (`completed` | `failed` | `loading`), and `client`. `loading` marks a retryable
+  "model is loading" 503 on a router host, so a model swap is not counted as a failure.
 - `client` is taken from the `X-Client` request header when present; otherwise a short form of
   `User-Agent` (product token before `/`).
 - Query parameters: `limit` (default 50, capped at buffer size), optional `model`, `client`, and
@@ -29,7 +30,9 @@ completions plus a stdio MCP server that wraps existing diagnostic endpoints (`/
 ### MCP server (`llm-home-lab-mcp`)
 
 - Stdio transport, read-only tools:
-  - `fleet_status` — compact JSON combining per-node status, loaded models, `in_flight_by_model`,
+  - `fleet_status` — compact JSON combining per-node status, loaded models (`loaded_models`: servable `loaded` or
+    `sleeping`), per-model `model_states` (so a `loading` or `failed` swap is visible),
+    `in_flight_by_model`,
     lease holder, `recent_failures`, per-model `/v1/capacity`, and firing `/v1/alerts`.
   - `recent_activity` — wraps `GET /v1/activity` with optional `limit`, `model`, `client`,
     `max_age_s`.
