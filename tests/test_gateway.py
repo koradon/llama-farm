@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from registry_test_helpers import inert_external_load_probe, new_registry_db_path
@@ -13,6 +14,7 @@ from llm_home_lab.backends.base import (
     BackendResponseError,
     BackendTimeoutError,
 )
+from llm_home_lab.backends.llamaserver import LlamaCPPServerBackend
 from llm_home_lab.health.monitor import HealthMonitor
 from llm_home_lab.observability.alerts import AlertEvaluator
 from llm_home_lab.observability.metrics import MetricsRegistry
@@ -39,11 +41,16 @@ def _permissive_key_store() -> ApiKeyStore:
     )
 
 
-def _app_for(backend):
+def _app_for(backend, *, swap_mode="none", context_window=8192):
     registry = HostRegistry(new_registry_db_path())
     registry.register(
         backend.backend_id,
-        HostCapabilities(backend_type="fake", context_window=8192, base_url="unused"),
+        HostCapabilities(
+            backend_type="fake",
+            context_window=context_window,
+            base_url="unused",
+            swap_mode=swap_mode,
+        ),
         HostCapacity(max_concurrent_requests=1000),
         at=datetime.now(UTC),
     )
@@ -228,6 +235,205 @@ def test_streaming_request_returns_sse_chunks_ending_in_done():
     assert first_chunk["choices"][0]["delta"] == {"role": "assistant", "content": "Hel"}
     last_data_chunk = json.loads(lines[-2].removeprefix("data: "))
     assert last_data_chunk["choices"][0]["finish_reason"] == "stop"
+
+
+PRIOR_TOOL_CALL = {
+    "id": "call_earlier",
+    "type": "function",
+    "function": {"name": "lookup", "arguments": '{ "query": "previous" }'},
+}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("swap_mode", ["none", "router"])
+def test_llamaserver_tool_call_round_trip(stream, swap_mode):
+    definitions = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": ["string", "null"], "default": None}},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        }
+    ]
+    messages = [
+        {"role": "user", "content": "Look up a value"},
+        {"role": "assistant", "content": None, "tool_calls": [PRIOR_TOOL_CALL]},
+        {"role": "tool", "content": "private tool result", "tool_call_id": "call_earlier"},
+        {
+            "role": "assistant",
+            "tool_calls": [PRIOR_TOOL_CALL | {"id": "call_second"}],
+        },
+        {
+            "role": "tool",
+            "content": [{"type": "text", "text": ""}],
+            "tool_call_id": "call_second",
+            "name": "lookup",
+        },
+    ]
+    tool_choice = {"type": "function", "function": {"name": "lookup"}}
+    payload = {
+        "model": "test-model",
+        "messages": messages,
+        "tools": definitions,
+        "tool_choice": tool_choice,
+        "parallel_tool_calls": not stream,
+        "stream": stream,
+    }
+    first_call = {"index": 0, "id": "call_first", "type": "function"}
+    second_call = {"index": 1, "id": "call_next", "type": "function"}
+    deltas = [
+        {"tool_calls": [first_call | {"function": {"name": "lookup", "arguments": "{"}}]},
+        {
+            "content": None,
+            "tool_calls": [
+                second_call | {"function": {"name": "look", "arguments": '{ "query": '}},
+                {"index": 0, "function": {"arguments": '"query": null}'}},
+            ],
+        },
+        {"tool_calls": [{"index": 1, "function": {"name": "up", "arguments": '"secret"}'}}]},
+        {},
+    ]
+    reasons = [None, None, None, "tool_calls"]
+    upstream = [
+        {"choices": [{"delta": delta, "finish_reason": reason}]}
+        for delta, reason in zip(deltas, reasons, strict=True)
+    ] + [{"choices": [], "usage": {"prompt_tokens": 25, "completion_tokens": 10}}]
+    captured = []
+
+    def handler(http_request):
+        if http_request.url.path == "/models":
+            return httpx.Response(
+                200, json={"data": [{"id": "test-model", "status": {"value": "loaded"}}]}
+            )
+        if http_request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        assert http_request.url.path == "/v1/chat/completions"
+        captured.append(json.loads(http_request.content))
+        sse = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in upstream)
+        return httpx.Response(200, text=sse + "data: [DONE]\n\n")
+
+    backend = LlamaCPPServerBackend(
+        base_url="http://fake-backend",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+        swap_mode=swap_mode,
+    )
+    backend.backend_id = "fake-backend"
+    client = TestClient(_app_for(backend, swap_mode=swap_mode), headers=AUTH_HEADERS)
+
+    response = client.post("/v1/chat/completions", json=payload)
+    activity = client.get("/v1/activity")
+    metrics = client.get("/metrics").text
+    nodes = client.get("/v1/nodes").json()["nodes"]
+
+    assert response.status_code == 200
+    assert captured == [
+        payload
+        | {
+            "session_id": None,
+            "task_type": None,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    ]
+    if stream:
+        *lines, done = response.text.strip().split("\n\n")
+        choices = [json.loads(line.removeprefix("data: "))["choices"][0] for line in lines]
+        assert [choice["delta"].get("tool_calls") for choice in choices] == [
+            delta.get("tool_calls") for delta in deltas
+        ]
+        assert [choice["finish_reason"] for choice in choices] == reasons
+        assert done == "data: [DONE]"
+    else:
+        body = response.json()
+        assert body["choices"] == [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_first",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"query": null}'},
+                        },
+                        {
+                            "id": "call_next",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{ "query": "secret"}'},
+                        },
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+        assert body["usage"] == {
+            "prompt_tokens": 25,
+            "completion_tokens": 10,
+            "total_tokens": 35,
+        }
+    assert activity.status_code == 200
+    (record,) = activity.json()["activity"]
+    assert record["status"] == "completed"
+    assert record["model"] == "test-model"
+    assert record["node"] == "fake-backend"
+    assert "private tool result" not in activity.text
+    assert "previous" not in activity.text
+    assert "secret" not in activity.text
+    assert 'llm_home_lab_host_completions_total{host_id="fake-backend"} 1' in metrics
+    assert nodes[0]["in_flight"] == 0
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "tool", "content": "value"},
+        {"role": "tool", "content": "value", "tool_call_id": " "},
+        {"role": "tool", "content": None, "tool_call_id": "call_earlier"},
+        {"role": "tool", "content": [{"type": "text"}], "tool_call_id": "call_earlier"},
+        {"role": "user", "content": "value", "tool_call_id": "call_earlier"},
+        {"role": "assistant", "content": None, "tool_calls": []},
+        {"role": "assistant", "tool_calls": [PRIOR_TOOL_CALL | {"function": {"name": "lookup"}}]},
+        {"role": "user", "content": "value", "tool_calls": [PRIOR_TOOL_CALL]},
+    ],
+)
+def test_malformed_tool_messages_are_rejected(message):
+    client = TestClient(_app_for(FakeBackend()), headers=AUTH_HEADERS)
+
+    response = client.post(
+        "/v1/chat/completions", json={"model": "test-model", "messages": [message]}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_tool_schemas_and_history_count_toward_context_window():
+    client = TestClient(_app_for(FakeBackend(), context_window=64), headers=AUTH_HEADERS)
+    baseline = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
+    schema = {"type": "function", "function": {"name": "lookup", "description": "word " * 100}}
+    call = PRIOR_TOOL_CALL | {"function": {"name": "lookup", "arguments": "word " * 100}}
+
+    plain = client.post("/v1/chat/completions", json=baseline)
+    large_schema = client.post("/v1/chat/completions", json=baseline | {"tools": [schema]})
+    large_history = client.post(
+        "/v1/chat/completions",
+        json=baseline | {"messages": [{"role": "assistant", "tool_calls": [call]}]},
+    )
+
+    assert plain.status_code == 200
+    for rejected in (large_schema, large_history):
+        assert rejected.status_code == 503
+        assert "context window" in rejected.json()["error"]["message"]
 
 
 def test_non_router_streaming_commits_headers_before_upstream_error():

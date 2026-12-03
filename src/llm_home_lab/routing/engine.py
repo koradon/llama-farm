@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from llm_home_lab.api.models import ChatCompletionRequest
+from llm_home_lab.api.models import ChatCompletionRequest, Message
 from llm_home_lab.routing.models import (
     NoAvailableBackendError,
     RoutingCandidate,
@@ -11,7 +11,15 @@ from llm_home_lab.routing.models import (
 
 
 def _estimate_token_budget(request: ChatCompletionRequest) -> int:
-    total_chars = sum(len(message.content) for message in request.messages)
+    total_chars = 0
+    for message in request.messages:
+        if isinstance(message, Message):
+            total_chars += len(message.content)
+        else:
+            total_chars += len(message.model_dump_json(exclude={"role"}, exclude_unset=True))
+    total_chars += sum(
+        len(tool.model_dump_json(exclude_unset=True)) for tool in request.tools or ()
+    )
     return -(-total_chars // 4)
 
 

@@ -69,3 +69,30 @@ Feature: OpenAI-compatible chat completions gateway
     Given all host slots are occupied and another request is queued
     When that queued caller disconnects
     Then its queue entry is removed without acquiring a host slot
+
+  Scenario: A client continues a conversation with a tool result
+    Given a fake llama-server backend that returns interleaved tool-call fragments
+    When the client submits function tools, tool choice, and a parallel-call preference
+    And its history includes an assistant tool call with null content and a tool result
+    Then the backend receives the tool fields and messages as supplied
+    And the non-streaming response assembles each call into "message.tool_calls"
+    And the response has null assistant content and "tool_calls" as its finish reason
+    And the gateway records one completion
+
+  Scenario: Streaming forwards tool calls in order
+    Given a fake llama-server backend that returns tool-call fragments without text
+    When the client requests a streaming completion
+    Then each "delta.tool_calls" fragment retains its index and arrives in backend order
+    And the response relays a "tool_calls" finish reason before "[DONE]"
+
+  Scenario: A malformed tool result is rejected
+    When the client posts a "tool" message without a "tool_call_id"
+    Then the response has HTTP status 400
+    And the response body matches the OpenAI error envelope shape
+    And no request is forwarded to any backend
+
+  Scenario: A text-only request retains the existing wire format
+    Given a fake llama-server backend
+    When the client posts a text request with generation controls omitted
+    Then the backend receives the original text payload byte for byte
+    And the response uses the existing text format

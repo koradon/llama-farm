@@ -70,6 +70,11 @@ limits, and auth, with zero changes upstream of backend selection
 
 ## Behavior
 
+**Function tool calling**: the adapter forwards function tool requests in either swap mode.
+It relays streaming tool-call fragments and assembles them by index for callers of
+`complete()`. See the [API contract](20260711-openai-compatible-api-gateway.md#function-tool-calling)
+and [node runbook](../runbooks/llamaserver-node-tool-calling.md).
+
 **Successful completion / streaming / timeout / connection failure / non-2xx response**:
 identical contract to [LMStudioBackend](20260711-lmstudio-backend-adapter.md#behavior) — the
 wire format (OpenAI-compatible SSE) and failure classification are the same, since both backends

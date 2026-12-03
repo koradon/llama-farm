@@ -1,12 +1,62 @@
-"""Close inference responses before their owning request can release capacity."""
+"""Handle streamed inference and close responses before releasing capacity."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import anyio
 import httpx
 
-from llm_home_lab.backends.base import BackendChunk
+from llm_home_lab.backends.base import BackendChunk, BackendResponse
+
+
+async def collect_completion(
+    iterator: AsyncIterator[BackendChunk], *, model: str, backend_id: str, logger: logging.Logger
+) -> BackendResponse:
+    """Assemble a non-streaming response from an OpenAI SSE stream."""
+    content_parts: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    tool_function_parts: dict[int, dict[str, list[str]]] = {}
+    finish_reason = "stop"
+    usage: dict[str, int] | None = None
+
+    async with closing_chunks(iterator) as chunks:
+        async for chunk in chunks:
+            if chunk.content:
+                content_parts.append(chunk.content)
+            if chunk.finish_reason is not None:
+                finish_reason = chunk.finish_reason
+            if chunk.usage is not None:
+                usage = chunk.usage
+            for delta in chunk.tool_calls or ():
+                index = delta["index"]
+                call = tool_calls.setdefault(index, {})
+                call.update({key: value for key, value in delta.items() if key != "index"})
+                if function := delta.get("function"):
+                    parts = tool_function_parts.setdefault(index, {})
+                    for field, fragment in function.items():
+                        if fragment is not None:
+                            parts.setdefault(field, []).append(fragment)
+
+    if usage is None:
+        logger.warning(
+            "backend %s did not report usage for this completion; recording 0 tokens",
+            backend_id,
+        )
+        usage = {"prompt_tokens": 0, "completion_tokens": 0}
+
+    for index, parts in tool_function_parts.items():
+        tool_calls[index]["function"] = {field: "".join(values) for field, values in parts.items()}
+
+    return BackendResponse(
+        model=model,
+        content="".join(content_parts) if content_parts or not tool_calls else None,
+        finish_reason=finish_reason,
+        prompt_tokens=usage["prompt_tokens"],
+        completion_tokens=usage["completion_tokens"],
+        tool_calls=[tool_calls[index] for index in sorted(tool_calls)] or None,
+    )
 
 
 @asynccontextmanager

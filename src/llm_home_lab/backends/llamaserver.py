@@ -14,7 +14,7 @@ from llm_home_lab.backends.base import (
     BackendTimeoutError,
     RouterModelState,
 )
-from llm_home_lab.backends.http_stream import closing_chunks, inference_response
+from llm_home_lab.backends.http_stream import collect_completion, inference_response
 from llm_home_lab.registry.models import SwapMode
 
 logger = logging.getLogger(__name__)
@@ -127,32 +127,11 @@ class LlamaCPPServerBackend:
         # timeout resets on every received chunk, so this turns "max total generation time"
         # into "max gap between received bytes" for both response modes
         # (mirrors LMStudioBackend's ADR-0003 rationale).
-        content_parts: list[str] = []
-        finish_reason = "stop"
-        usage: dict[str, int] | None = None
-
-        async with closing_chunks(self._stream_chunks(request)) as chunks:
-            async for chunk in chunks:
-                if chunk.content:
-                    content_parts.append(chunk.content)
-                if chunk.finish_reason is not None:
-                    finish_reason = chunk.finish_reason
-                if chunk.usage is not None:
-                    usage = chunk.usage
-
-        if usage is None:
-            logger.warning(
-                "backend %s did not report usage for this completion; recording 0 tokens",
-                self.backend_id,
-            )
-            usage = {"prompt_tokens": 0, "completion_tokens": 0}
-
-        return BackendResponse(
+        return await collect_completion(
+            self._stream_chunks(request),
             model=request.model,
-            content="".join(content_parts),
-            finish_reason=finish_reason,
-            prompt_tokens=usage["prompt_tokens"],
-            completion_tokens=usage["completion_tokens"],
+            backend_id=self.backend_id,
+            logger=logger,
         )
 
     def stream(self, request: ChatCompletionRequest) -> AsyncIterator[BackendChunk]:
@@ -188,10 +167,12 @@ class LlamaCPPServerBackend:
                         if choices:
                             choice = choices[0]
                             received_any = True
+                            delta = choice["delta"]
                             yield BackendChunk(
-                                content=choice["delta"].get("content", ""),
+                                content=delta.get("content", ""),
                                 finish_reason=choice.get("finish_reason"),
                                 usage=chunk_usage,
+                                tool_calls=delta.get("tool_calls"),
                             )
                         elif chunk_usage is not None:
                             received_any = True
@@ -247,7 +228,7 @@ def _parse_router_model_state(entry: object) -> RouterModelState | None:
 
 
 def _to_llamaserver_payload(request: ChatCompletionRequest) -> dict[str, object]:
-    return request.model_dump(exclude={"stream"} | request.unset_generation_fields()) | {
+    return request.backend_payload({"stream"}) | {
         "stream": True,
         "stream_options": {"include_usage": True},
     }

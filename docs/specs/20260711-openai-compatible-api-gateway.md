@@ -57,9 +57,32 @@ shape, per the backend adapter's error classification.
 - Empty `messages` array → validation error, not forwarded.
 - `stream` omitted → defaults to non-streaming (`false`), matching OpenAI's default.
 - Unsupported/unrecognized top-level fields → ignored rather than rejected, to tolerate
-  forward-compatible OpenAI clients. The exceptions are `temperature`, `max_tokens`,
-  `chat_template_kwargs` and `response_format`, which are validated and forwarded to the backend
-  (see [generation parameter forwarding](20261009-generation-parameter-forwarding.md)).
+  forward-compatible OpenAI clients. Recognized fields include the
+  [generation parameters](20261009-generation-parameter-forwarding.md) and tool fields below.
+
+## Function tool calling
+
+- The gateway forwards OpenAI `tools` function definitions, `tool_choice` (`none`, `auto`,
+  `required`, or a named function), and `parallel_tool_calls` when supplied. The backend and
+  the model's chat template determine which tool choices and parallel calls they support.
+- An assistant message can include `tool_calls`. Each call has an ID, type `function`, a
+  function name, and an arguments string. Assistant messages with calls may omit `content` or
+  send `null`. A `tool` message carries `content`, a nonblank `tool_call_id`, and an
+  optional `name`. Both roles accept text as a string or as OpenAI text parts in these
+  messages. Invalid tool messages receive HTTP 400 before dispatch.
+- The client executes tools and supplies their results as messages. The gateway forwards
+  arguments and results as supplied, including whitespace within strings.
+- Streaming responses relay `delta.tool_calls` fragments in backend order with their indices
+  and finish reason. Non-streaming responses assemble fragments by index into
+  `message.tool_calls`, with `content: null` for tool-only output and the backend's
+  `finish_reason` (typically `tool_calls`).
+- Routing, model swaps, node leases, and slot ownership apply as they do to text requests.
+  The context estimate includes tool definitions and tool history. A tool-call completion
+  counts once regardless of how many calls it contains. Activity records contain request
+  metadata without tool arguments or message content. Text-only payloads retain their
+  existing shape and omit unused tool fields.
+
+See the [llama-server node runbook](../runbooks/llamaserver-node-tool-calling.md) for template requirements.
 
 ## Request lifetime
 
@@ -89,10 +112,9 @@ Keep scenarios in a sibling Gherkin file: `docs/specs/features/20260711-openai-c
   gateway)
 - ADR: [0001-python-as-implementation-language](../adr/0001-python-as-implementation-language.md)
 - Acceptance: `docs/specs/features/20260711-openai-compatible-api-gateway.feature`
+- Issue: [Gateway tool passthrough](https://github.com/koradon/llm-home-lab/issues/103)
 
 ## Open Questions
 
-- Which OpenAI Chat Completions fields are in scope for M1 (e.g. function/tool calling,
-  `response_format`) versus deferred to a later milestone?
 - Exact HTTP status code mapping for each backend failure classification (depends on the LM
   Studio adapter's error taxonomy, not yet defined).

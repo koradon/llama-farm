@@ -418,19 +418,23 @@ def _captured_payload(request: ChatCompletionRequest) -> dict:
 
 
 async def test_payload_is_unchanged_when_no_generation_parameters_are_set():
-    run, captured = _captured_payload(_request())
+    captured = []
 
-    await run()
+    def handler(http_request):
+        captured.append(http_request.content)
+        return _sse_response(*SUCCESSFUL_SSE_LINES)
+
+    backend = LlamaCPPServerBackend(
+        base_url="http://llamaserver.local:8080",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    await backend.complete(_request())
 
     assert captured == [
-        {
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "session_id": None,
-            "task_type": None,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
+        b'{"model":"test-model","messages":[{"role":"user","content":"Hi"}],'
+        b'"session_id":null,"task_type":null,"stream":true,"stream_options":{"include_usage":true}}'
     ]
 
 
