@@ -11,6 +11,7 @@ from llm_home_lab.backends.llamaserver import LlamaCPPServerBackend
 from llm_home_lab.backends.lmstudio import LMStudioBackend
 from llm_home_lab.health.monitor import HealthMonitor
 from llm_home_lab.leases.settings import lease_settings_from_env
+from llm_home_lab.observability.activity_log import DEFAULT_ACTIVITY_BUFFER_SIZE, ActivityLog
 from llm_home_lab.observability.alerts import AlertEvaluator
 from llm_home_lab.observability.completion_log import CompletionLog
 from llm_home_lab.observability.metrics import MetricsRegistry
@@ -161,6 +162,14 @@ def create_default_app() -> FastAPI:
             window=timedelta(
                 seconds=float(os.environ.get("ORCHESTRATOR_THROUGHPUT_WINDOW_S", "3600"))
             ),
+        ),
+        activity_log=ActivityLog(
+            max_entries=int(
+                os.environ.get(
+                    "ORCHESTRATOR_ACTIVITY_BUFFER_SIZE",
+                    str(DEFAULT_ACTIVITY_BUFFER_SIZE),
+                )
+            )
         ),
         lease_settings=lease_settings_from_env(),
     )

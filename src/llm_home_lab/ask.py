@@ -134,7 +134,7 @@ def run(
         base = (env.get("ORCHESTRATOR_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
         if not urlsplit(base).path:
             base += "/v1"
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "X-Client": "llm-ask"}
         if env.get("ORCHESTRATOR_API_KEY"):
             headers["Authorization"] = f"Bearer {env['ORCHESTRATOR_API_KEY']}"
         with httpx.Client(transport=transport, timeout=REQUEST_TIMEOUT, trust_env=False) as client:

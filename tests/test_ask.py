@@ -80,6 +80,7 @@ def test_default_request_turns_thinking_off_with_temperature_zero():
 
     assert code == 0
     assert str(h.requests[0].url) == "http://127.0.0.1:8080/v1/chat/completions"
+    assert h.requests[0].headers["X-Client"] == "llm-ask"
     assert h.body == {
         "model": "gemma-4-26B-A4B-it",
         "messages": [{"role": "user", "content": "say hi"}],

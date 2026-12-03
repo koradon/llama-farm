@@ -40,6 +40,12 @@ from llm_home_lab.leases.models import (
     ReservableHost,
 )
 from llm_home_lab.leases.path import rewrite_lease_path
+from llm_home_lab.observability.activity_log import (
+    MAX_ACTIVITY_AGE_S,
+    ActivityLog,
+    ActivityStatus,
+    client_label_from_headers,
+)
 from llm_home_lab.observability.alerts import AlertEvaluator
 from llm_home_lab.observability.completion_log import CompletionLog
 from llm_home_lab.observability.metrics import MetricsRegistry
@@ -192,6 +198,7 @@ def create_app(
     external_load_probe: LoadProbe | None = None,
     health_poll_interval: float | None = None,
     completion_log: CompletionLog | None = None,
+    activity_log: ActivityLog | None = None,
     lease_book: NodeLeaseBook | None = None,
     lease_settings: LeaseSettings | None = None,
     lease_clock: Callable[[], datetime] | None = None,
@@ -202,6 +209,7 @@ def create_app(
 
     external_load_probe = external_load_probe or ExternalLoadProbe()
     completion_log = completion_log or CompletionLog()
+    activity_log = activity_log or ActivityLog()
     lease_book = lease_book or NodeLeaseBook(lease_settings)
 
     def _lease_now() -> datetime:
@@ -1141,6 +1149,41 @@ def create_app(
             ]
         }
 
+    @app.get("/v1/activity", response_model=None)
+    async def list_activity(
+        limit: int = 50,
+        model: str | None = None,
+        client: str | None = None,
+        max_age_s: int | None = None,
+    ) -> JSONResponse | dict[str, object]:
+        if limit < 1:
+            return _error_response(
+                400, "limit must be >= 1", "invalid_request_error", "invalid_request"
+            )
+        if limit > activity_log.max_entries:
+            limit = activity_log.max_entries
+        if max_age_s is not None and not 1 <= max_age_s <= MAX_ACTIVITY_AGE_S:
+            return _error_response(
+                400,
+                f"max_age_s must be between 1 and {MAX_ACTIVITY_AGE_S}",
+                "invalid_request_error",
+                "invalid_request",
+            )
+        max_age = None if max_age_s is None else timedelta(seconds=max_age_s)
+        at = _health_now()
+        records = activity_log.recent(
+            limit=limit,
+            model=model,
+            client=client,
+            max_age=max_age,
+            at=at,
+        )
+        return {
+            "activity": [entry.to_dict() for entry in records],
+            "limit": limit,
+            "buffer_max": activity_log.max_entries,
+        }
+
     @app.get("/metrics")
     async def metrics() -> Response:
         body = metrics_registry.render_prometheus(datetime.now(UTC), registry, scheduling_queue)
@@ -1168,6 +1211,54 @@ def create_app(
         response: Response,
         http_request: Request,
     ) -> StreamingResponse | dict[str, object]:
+        started = time.perf_counter()
+        client_label = client_label_from_headers(
+            x_client=http_request.headers.get("X-Client"),
+            user_agent=http_request.headers.get("user-agent"),
+        )
+
+        activity_recorded = False
+
+        def _record_activity(status: ActivityStatus, *, node: str | None) -> None:
+            nonlocal activity_recorded
+            if activity_recorded:
+                return
+            activity_recorded = True
+            activity_log.record(
+                at=datetime.now(UTC),
+                model=request.model,
+                node=node,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                status=status,
+                client=client_label,
+            )
+
+        activity_node_holder: dict[str, str | None] = {"node": None}
+        try:
+            return await _chat_completions_inner(
+                request,
+                response,
+                http_request,
+                activity_node_holder,
+                lambda status: _record_activity(status, node=activity_node_holder["node"]),
+            )
+        except ModelLoadingError:
+            _record_activity("loading", node=activity_node_holder["node"])
+            raise
+        except BaseException:
+            _record_activity("failed", node=activity_node_holder["node"])
+            raise
+
+    async def _chat_completions_inner(
+        request: ChatCompletionRequest,
+        response: Response,
+        http_request: Request,
+        activity_node_holder: dict[str, str | None],
+        record_activity: Callable[[ActivityStatus], None],
+    ) -> StreamingResponse | dict[str, object]:
+        def _set_activity_node(node_id: str) -> None:
+            activity_node_holder["node"] = node_id
+
         now = _health_now()
         lease_now = _lease_now()
         token = http_request.headers.get(LEASE_HEADER)
@@ -1405,6 +1496,7 @@ def create_app(
             _reserve_model_slot(reserved_host, request.model)
 
         backend = backends_by_id[decision.backend_id]
+        _set_activity_node(decision.backend_id)
         is_router_host = reserved_host.capabilities.swap_mode == "router"
         if is_router_host and not health_monitor.claim_model_trial(
             decision.backend_id, request.model, _health_now()
@@ -1413,6 +1505,11 @@ def create_app(
             raise NoAvailableBackendError("no healthy backend available for model trial")
 
         if request.stream:
+
+            def _release_stream_slot() -> None:
+                _release_model_slot(reserved_host, request.model)
+                record_activity("failed")
+
             chunks = SlotStream(
                 _stream_chunks(
                     backend,
@@ -1423,8 +1520,9 @@ def create_app(
                     decision.backend_id,
                     router_mode=is_router_host,
                     health_clock=health_clock,
+                    on_activity_finish=record_activity,
                 ),
-                lambda: _release_model_slot(reserved_host, request.model),
+                _release_stream_slot,
             )
             if is_router_host:
                 try:
@@ -1525,6 +1623,7 @@ def create_app(
                 )
 
             response.headers["X-Backend-Id"] = decision.backend_id
+            record_activity("completed" if is_healthy_completion else "failed")
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex}",
                 "object": "chat.completion",
@@ -1604,6 +1703,7 @@ async def _stream_chunks(
     *,
     router_mode: bool = False,
     health_clock: Callable[[], datetime] | None = None,
+    on_activity_finish: Callable[[ActivityStatus], None] | None = None,
 ) -> AsyncGenerator[str, None]:
     def _health_now() -> datetime:
         if health_clock is None:
@@ -1615,6 +1715,10 @@ async def _stream_chunks(
     usage: dict[str, int] | None = None
     saw_content = False
     last_finish_reason: str | None = None
+
+    def _finish_activity(status: ActivityStatus) -> None:
+        if on_activity_finish is not None:
+            on_activity_finish(status)
 
     stream_start = time.perf_counter()
     try:
@@ -1663,6 +1767,9 @@ async def _stream_chunks(
                     health_monitor.record_model_probe(
                         backend_id, request.model, healthy=False, at=_health_now()
                     )
+            _finish_activity(
+                "loading" if router_mode and _is_loading_response_error(exc) else "failed"
+            )
             raise
 
         stream_latency_ms = (time.perf_counter() - stream_start) * 1000
@@ -1689,6 +1796,7 @@ async def _stream_chunks(
         else:
             health_monitor.record_probe(backend_id, healthy=is_healthy_completion, at=_health_now())
 
+        _finish_activity("completed" if is_healthy_completion else "failed")
         yield "data: [DONE]\n\n"
     finally:
         if router_mode and health_monitor.has_model_trial(backend_id, request.model):

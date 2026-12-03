@@ -356,6 +356,7 @@ to be slower. A node with no `model_aliases` entry for a model behaves exactly a
 | `LLAMASERVER_MAX_RETRIES` | `2` | Retry count for a connection failure before any chunk arrives, for `llamaserver` hosts |
 | `ORCHESTRATOR_DISPATCH_WAIT_TIMEOUT_S` | `120` | How long a queued request waits for a free host slot before failing with `503` |
 | `ORCHESTRATOR_THROUGHPUT_WINDOW_S` | `3600` | Rolling window (seconds) behind the `tasks/h` and `tasks/h/slot` columns; kept in memory; after an orchestrator restart the rate is computed over the time observed so far (at least 60 s, at most the window), so it is usable from the first completions |
+| `ORCHESTRATOR_ACTIVITY_BUFFER_SIZE` | `500` | Capacity of the in-memory ring buffer behind `GET /v1/activity`; lost on restart |
 | `ORCHESTRATOR_LMS_BINARY_PATH` | `lms` | Path to the optional `lms` CLI for external node load visibility — see below |
 | `ORCHESTRATOR_EXTERNAL_LOAD_PROBE_INTERVAL_S` | `2` | Cache TTL (seconds) for external load probes; raise it if the `lms` subprocess overhead matters more than freshness for your setup |
 | `ORCHESTRATOR_LEASE_TTL_S` | `180` | Short node-lease length. A heartbeat renews it; a dead holder loses the node when it expires |
@@ -402,6 +403,9 @@ it runs; register more hosts if you need to run many long generations at once.
 - `GET /v1/capacity` — configured node-level `max_concurrent_requests` summed across online hosts. Pass
   `?model=<name>` to return the effective capacity for that model only, across online, unleased
   hosts that can serve it.
+- `GET /v1/activity` — recent completed, failed, or loading chat completions from an in-memory ring buffer
+  (`limit`, optional `model`, `client`, `max_age_s`). Clients should set `X-Client` (for example
+  `llm-ask`) so operators can tell workers apart.
 - `POST /v1/node-leases`, `POST /v1/node-leases/heartbeat`, `DELETE /v1/node-leases`,
   `POST /v1/node-leases/force-release` — reserve a node for a real-LLM check. See below.
 - `GET /health/live`, `GET /health/ready` — liveness/readiness (no auth required).
@@ -472,6 +476,41 @@ Cold loading requires `autoload: true` for the model. On a `503 model_loading` r
 and reports the gateway message if that check still returns `model_loading`.
 Exit code 0 indicates success, and exit code 1 reports an error on stderr.
 The command accepts plain text and prints the answer text.
+
+## Fleet view MCP (`llm-home-lab-mcp`)
+
+Read-only stdio MCP server for fleet supervisors. It wraps `GET /v1/nodes`, `/v1/capacity`,
+`/v1/alerts`, and `/v1/activity` — no lease, load, or control tools. Install the package from a
+checkout (`uv sync`), then register the server in your MCP harness (Firstmate registers it after
+merge). Uses `ORCHESTRATOR_BASE_URL` (gateway origin, default `http://127.0.0.1:8080`) and
+`ORCHESTRATOR_API_KEY`.
+
+```bash
+uv run llm-home-lab-mcp   # stdio — for harnesses that launch the command themselves
+```
+
+Claude Code:
+
+```bash
+claude mcp add --transport stdio llm-home-lab -- uv run --project /path/to/llm-home-lab llm-home-lab-mcp
+```
+
+Cursor (user `mcp.json`):
+
+```json
+"llm-home-lab": {
+  "command": "uv",
+  "args": ["run", "--project", "/path/to/llm-home-lab", "llm-home-lab-mcp"],
+  "env": {
+    "ORCHESTRATOR_BASE_URL": "http://127.0.0.1:8080",
+    "ORCHESTRATOR_API_KEY": "your-key"
+  }
+}
+```
+
+Tools: `fleet_status`, `recent_activity` (optional `limit`, `model`, `client`, `max_age_s`),
+`capacity` (optional `model`). Spec:
+[docs/specs/20261203-fleet-view-mcp.md](docs/specs/20261203-fleet-view-mcp.md).
 
 ## Terminal dashboard (TUI)
 

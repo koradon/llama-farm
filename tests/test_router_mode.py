@@ -1266,6 +1266,8 @@ def test_backend_503_loading_response_on_router_maps_to_model_loading_without_fa
         assert int(response.headers["Retry-After"]) > 0
         node = client.get("/v1/nodes").json()["nodes"][0]
         assert node["health"]["recent_failures"] == 0
+        activity = client.get("/v1/activity").json()["activity"]
+        assert [entry["status"] for entry in activity] == ["loading"]
 
 
 def test_streaming_backend_loading_response_before_first_probe():
@@ -1289,6 +1291,8 @@ def test_streaming_backend_loading_response_before_first_probe():
         assert response.json()["error"]["code"] == "model_loading"
         assert int(response.headers["Retry-After"]) > 0
         assert client.get("/v1/nodes").json()["nodes"][0]["health"]["recent_failures"] == 0
+        activity = client.get("/v1/activity").json()["activity"]
+        assert [entry["status"] for entry in activity] == ["loading"]
 
 
 def test_request_routes_to_ready_node_when_peer_router_node_is_loading():
