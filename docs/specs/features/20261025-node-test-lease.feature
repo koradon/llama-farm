@@ -39,6 +39,21 @@ Feature: Node test lease
     Then the orchestrator rejects the request
     And it does not route the request to another node
 
+  Scenario: E4 reads only the held router's runtime evidence
+    Given host-a is a leased llama-server router with an E4 model
+    When the lease holder reads /v1/e4/runtime
+    Then the attestation identifies host-a and its configured model and lease settings
+    And unavailable model digests are null
+    And the response omits backend paths and credentials
+
+  Scenario: E4 counts rendered prompt tokens without loading a model
+    Given an E4 model on host-a has gateway autoload enabled
+    When the lease holder requests an input-token count while the model is unloaded
+    Then the gateway rejects the request before rendering or tokenization
+    When the lease holder requests the count while the model is resident
+    Then the gateway returns the tokenizer's exact rendered prompt count
+    And the template and tokenizer calls both disable autoload
+
   Scenario: An in-flight request finishes after its node is reserved
     Given a completion is in flight on host-a
     When ada reserves host-a before that completion returns

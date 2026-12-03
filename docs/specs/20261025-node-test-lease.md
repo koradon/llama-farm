@@ -90,15 +90,45 @@ With the header, or with the token carried in `/lease/{token}/...`, the only can
 node, and only if it serves the model. Capacity and health waits apply to that node alone.
 The prefix is not an API key. A missing or invalid key is still rejected, and a key allowed
 only on `/v1/chat/completions` can complete through the leased base but cannot reserve.
-`/lease/{token}/v1/chat/completions`, `/lease/{token}/v1/capacity`, and `/lease/{token}/capacity`
-accept POST, GET, and GET respectively. Every other path or method under `/lease/{token}/`
-returns 404 without rewriting or executing the underlying route. Streaming is the same
-response as the unprefixed route.
+`/lease/{token}/v1/chat/completions` accepts POST, and
+`/lease/{token}/v1/capacity` and `/lease/{token}/capacity` accept GET. The E4 routes below
+also accept the prefix. Other paths or methods under `/lease/{token}/` return 404 before
+routing. Streaming uses the same response as the unprefixed route.
 
 Allowed hosts are read again when the request is admitted and takes a slot. An ordinary request
 that waited is not sent to a host reserved during the wait. A pinned request does not start
 after its lease has expired or been force-released, including when another holder has reserved
 that node. A queue poll admits only its own waiter; an earlier waiter stays queued.
+
+### E4 runtime attestation and input-token counts
+
+Both operations require a current lease on a llama-server router and use only that node.
+Use the leased base or send `X-LLM-Node-Lease` on the unprefixed route. When both forms
+are present, their tokens must match. API-key authorization uses the unprefixed paths.
+
+- `GET /v1/e4/runtime` returns `e4-gateway-runtime-v1` in `schema`, the leased `host_id`,
+  `backend_type`, the router's `router_max_resident_models`, `forwards_seed`, `gateway` and
+  `llama_server` builds, and `lease_settings` with integer `ttl_seconds`,
+  `max_ceiling_seconds` and `min_active_nodes`. The builds identify the installed gateway
+  source and the running router's reported build. The current gateway reports
+  `forwards_seed: false`.
+- `models` uses the E4 protocol keys `e4b`, `gemma26`, `hy`, and `euro` for the
+  corresponding configured routes. Each record includes `identity`, `alias`, effective
+  gateway `context` and `slots`, a `slot_class` of `<slots>x<context>`, gateway
+  `autoload` eligibility, and `pins`. The `weights`, `tokenizer`, `chat_template` and
+  `launch_config` pins carry SHA-256 digests reported by the model inventory or matching
+  resident model's properties. Each unavailable digest is JSON `null`. Stock llama-server
+  metadata can omit these digests. E4 preflight requires all four.
+- `POST /v1/e4/input-tokens` accepts the E4 text chat-completion payload. It renders with
+  the model's installed chat template and tokenizes the full prompt using the completion
+  path's special-token settings. It returns `host_id`, `model` and integer `input_tokens`.
+  The gateway returns `409 model_not_resident` for a model that is unloaded, loading,
+  failed or sleeping. Rendering and tokenization run with router autoload disabled and
+  without inference.
+
+Missing or invalid lease tokens return 403. A lease that expires during a request returns
+409 and stops further backend calls. The responses omit upstream paths, raw metadata and
+credentials.
 
 ### Wrapper
 
@@ -194,6 +224,7 @@ See `docs/specs/features/20261025-node-test-lease.feature`.
 - ADR: [0013-node-test-lease](../adr/0013-node-test-lease.md)
 - Spec: [TUI operator dashboard](20260719-tui-operator-dashboard.md)
 - Issue: https://github.com/koradon/llm-home-lab/issues/82
+- E4 attestation: [Issue 100](https://github.com/koradon/llm-home-lab/issues/100)
 - Acceptance: `docs/specs/features/20261025-node-test-lease.feature`
 
 ## Open Questions
