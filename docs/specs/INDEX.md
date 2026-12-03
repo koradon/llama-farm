@@ -25,3 +25,4 @@
 | `20260810-per-host-task-throughput.md` | Per-host task throughput and busy/total slot display | draft |
 | `20261009-generation-parameter-forwarding.md` | Generation Parameter Forwarding | accepted |
 | `20261025-node-test-lease.md` | Node test lease | accepted |
+| `20261203-fleet-view-mcp.md` | Fleet view API and MCP (v1) | accepted |

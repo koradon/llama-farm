@@ -402,6 +402,9 @@ it runs; register more hosts if you need to run many long generations at once.
 - `GET /v1/capacity` — configured node-level `max_concurrent_requests` summed across online hosts. Pass
   `?model=<name>` to return the effective capacity for that model only, across online, unleased
   hosts that can serve it.
+- `GET /v1/activity` — recent completed or failed chat completions from an in-memory ring buffer
+  (`limit`, optional `model`, `client`, `max_age_s`). Clients should set `X-Client` (for example
+  `llm-ask`) so operators can tell workers apart.
 - `POST /v1/node-leases`, `POST /v1/node-leases/heartbeat`, `DELETE /v1/node-leases`,
   `POST /v1/node-leases/force-release` — reserve a node for a real-LLM check. See below.
 - `GET /health/live`, `GET /health/ready` — liveness/readiness (no auth required).
@@ -472,6 +475,41 @@ Cold loading requires `autoload: true` for the model. On a `503 model_loading` r
 and reports the gateway message if that check still returns `model_loading`.
 Exit code 0 indicates success, and exit code 1 reports an error on stderr.
 The command accepts plain text and prints the answer text.
+
+## Fleet view MCP (`llm-home-lab-mcp`)
+
+Read-only stdio MCP server for fleet supervisors. It wraps `GET /v1/nodes`, `/v1/capacity`,
+`/v1/alerts`, and `/v1/activity` — no lease, load, or control tools. Install the package from a
+checkout (`uv sync`), then register the server in your MCP harness (Firstmate registers it after
+merge). Uses `ORCHESTRATOR_BASE_URL` (gateway origin, default `http://127.0.0.1:8080`) and
+`ORCHESTRATOR_API_KEY`.
+
+```bash
+uv run llm-home-lab-mcp   # stdio — for harnesses that launch the command themselves
+```
+
+Claude Code:
+
+```bash
+claude mcp add --transport stdio llm-home-lab -- uv run --project /path/to/llm-home-lab llm-home-lab-mcp
+```
+
+Cursor (user `mcp.json`):
+
+```json
+"llm-home-lab": {
+  "command": "uv",
+  "args": ["run", "--project", "/path/to/llm-home-lab", "llm-home-lab-mcp"],
+  "env": {
+    "ORCHESTRATOR_BASE_URL": "http://127.0.0.1:8080",
+    "ORCHESTRATOR_API_KEY": "your-key"
+  }
+}
+```
+
+Tools: `fleet_status`, `recent_activity` (optional `limit`, `model`, `client`, `max_age_s`),
+`capacity` (optional `model`). Spec:
+[docs/specs/20261203-fleet-view-mcp.md](docs/specs/20261203-fleet-view-mcp.md).
 
 ## Terminal dashboard (TUI)
 
