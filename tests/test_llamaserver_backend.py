@@ -418,19 +418,23 @@ def _captured_payload(request: ChatCompletionRequest) -> dict:
 
 
 async def test_payload_is_unchanged_when_no_generation_parameters_are_set():
-    run, captured = _captured_payload(_request())
+    captured = []
 
-    await run()
+    def handler(http_request):
+        captured.append(http_request.content)
+        return _sse_response(*SUCCESSFUL_SSE_LINES)
+
+    backend = LlamaCPPServerBackend(
+        base_url="http://llamaserver.local:8080",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    await backend.complete(_request())
 
     assert captured == [
-        {
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "session_id": None,
-            "task_type": None,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
+        b'{"model":"test-model","messages":[{"role":"user","content":"Hi"}],'
+        b'"session_id":null,"task_type":null,"stream":true,"stream_options":{"include_usage":true}}'
     ]
 
 
@@ -493,3 +497,143 @@ async def test_reasoning_effort_is_forwarded_to_llamaserver_when_set():
     assert payload["reasoning_effort"] == "off"
     assert "temperature" not in payload
     assert "max_tokens" not in payload
+
+
+async def test_explicit_null_tool_fields_are_omitted_from_llamaserver_payload():
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": None,
+            "tool_choice": None,
+            "parallel_tool_calls": None,
+        }
+    )
+    run, captured = _captured_payload(request)
+
+    await run()
+
+    (payload,) = captured
+    assert {"tools", "tool_choice", "parallel_tool_calls"}.isdisjoint(payload)
+
+
+async def test_partial_null_tool_fields_forward_only_non_null_values():
+    tool = {"type": "function", "function": {"name": "lookup"}}
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [tool],
+            "tool_choice": None,
+            "parallel_tool_calls": None,
+        }
+    )
+    run, captured = _captured_payload(request)
+
+    await run()
+
+    (payload,) = captured
+    assert payload["tools"] == [tool]
+    assert "tool_choice" not in payload
+    assert "parallel_tool_calls" not in payload
+
+
+async def test_tool_call_delta_placeholders_do_not_clobber_metadata():
+    sse_lines = [
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "lookup", "arguments": "{"},
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "",
+                                    "type": "",
+                                    "function": {"name": "", "arguments": "{"},
+                                },
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": None,
+                                    "type": None,
+                                    "function": {"name": None, "arguments": '"q":'},
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '"x":2}'},
+                                },
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "",
+                                    "type": "",
+                                    "function": {"name": "", "arguments": "1}"},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        json.dumps({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+    ]
+
+    def handler(_http_request):
+        return _sse_response(*sse_lines)
+
+    backend = LlamaCPPServerBackend(
+        base_url="http://llamaserver.local:8080",
+        timeout=5.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await backend.complete(_request())
+
+    assert result.content is None
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": '{"q":1}'},
+        },
+        {
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "search", "arguments": '{"x":2}'},
+        },
+    ]

@@ -27,10 +27,12 @@ through the existing Prometheus → `/metrics` → TUI pipeline used for every o
 - New `MetricsRegistry.record_host_completion(host_id, latency_ms, prompt_tokens,
   completion_tokens, at)`, called from both completion paths in
   `src/llm_home_lab/api/app.py` — the non-streaming handler (next to its existing
-  `record_token_usage(...)` call, ~line 575) and `_stream_chunks` (next to its existing
-  `record_token_usage(...)` call, ~line 652) — **only when the completion is healthy**:
-  - Non-streaming: `not _is_degenerate_completion(result.content, result.finish_reason)`.
-  - Streaming: `saw_content and last_finish_reason == "stop"`.
+  `record_token_usage(...)` call) and `_stream_chunks` (next to its existing
+  `record_token_usage(...)` call) — **only when the completion is healthy** according to
+  `_completion_is_healthy`:
+  - Non-empty content with `finish_reason == "stop"`, or
+  - At least one tool call with `finish_reason == "tool_calls"` (counted once per completion
+    regardless of how many calls it contains).
   A completion that fails this check (or raises `BackendError`) contributes nothing.
 - `latency_ms` is the backend-call duration only:
   - Non-streaming: wall time of the `await backend.complete(request)` call.
@@ -73,7 +75,8 @@ host — the same convention the TUI already uses when a metric is missing (e.g.
 `p95_latency_ms` before any request has been recorded). `reqs` and `reqs/min` render as `0`.
 
 **Failed and degenerate completions are invisible to these metrics.** A request that raises
-`BackendError`, or completes with empty content or a non-`"stop"` finish reason, does not
+`BackendError`, or fails `_completion_is_healthy` (neither non-empty content with
+`finish_reason == "stop"` nor tool calls with `finish_reason == "tool_calls"`), does not
 increment `completions_total` and does not contribute to any average or min/max — even though it
 still feeds `HealthMonitor` and the existing `errors` column via `health_monitor.record_probe`.
 A persistently failing host can show a flat or stale `reqs`/`avg_lat_ms` alongside a climbing
@@ -112,7 +115,7 @@ Keep scenarios in a sibling Gherkin file:
   backend-call-only latency definition; Nodes-table placement
 - Module: `src/llm_home_lab/observability/metrics.py` (`MetricsRegistry`)
 - Module: `src/llm_home_lab/api/app.py` (`chat_completions`, `_stream_chunks`,
-  `_is_degenerate_completion`)
+  `_completion_is_healthy`)
 - Module: `src/llm_home_lab/tui/app.py` (Nodes table, `compute_token_rates`)
 - Acceptance: `docs/specs/features/2026-08-10-per-node-throughput-and-token-metrics.feature`
 

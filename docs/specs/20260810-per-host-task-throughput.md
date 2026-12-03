@@ -21,12 +21,11 @@ Busy/total slot counts remain available through the API. Dashboard layout is own
   `LlamaCPPServerLoadProbe` sets them to the `/slots` list length and the `is_processing` count;
   `ExternalLoadProbe` (LM Studio) leaves them `None`. `queued` is unchanged (backward compatible).
 - `GET /v1/nodes` `external_load` adds `total_slots` and `busy_slots`.
-- **A processed task** is one healthy completion: a non-streaming result that is not degenerate
-  (non-empty content, `finish_reason == "stop"`), or a stream that produced content and ended
-  with `finish_reason == "stop"` — the same condition as the existing
-  `MetricsRegistry.record_host_completion`. A `BackendError`, an empty or truncated completion,
-  and a stream without a clean stop are **not** counted. A streaming completion counts even if
-  the backend reported no usage.
+- **A processed task** is one healthy completion under the same `_completion_is_healthy` condition
+  as `MetricsRegistry.record_host_completion` (see
+  [per-node-throughput-and-token-metrics](2026-08-10-per-node-throughput-and-token-metrics.md)). A
+  `BackendError`, an empty or truncated completion, and a stream without a healthy finish are
+  **not** counted. A streaming completion counts even if the backend reported no usage.
 - Completions are recorded in an in-memory `CompletionLog` (a per-host deque of completion
   timestamps), at the same call sites as `record_host_completion`. Nothing is persisted.
 - **Window:** the trailing `window` (default 1 hour, `ORCHESTRATOR_THROUGHPUT_WINDOW_S`) ending

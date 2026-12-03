@@ -1597,8 +1597,10 @@ def create_app(
                 result.completion_tokens,
                 datetime.now(UTC),
             )
-            is_healthy_completion = not _is_degenerate_completion(
-                result.content, result.finish_reason
+            is_healthy_completion = _completion_is_healthy(
+                bool(result.content and result.content.strip()),
+                bool(result.tool_calls),
+                result.finish_reason,
             )
             if is_healthy_completion:
                 metrics_registry.record_host_completion(
@@ -1624,6 +1626,9 @@ def create_app(
 
             response.headers["X-Backend-Id"] = decision.backend_id
             record_activity("completed" if is_healthy_completion else "failed")
+            message: dict[str, object] = {"role": "assistant", "content": result.content}
+            if result.tool_calls:
+                message["tool_calls"] = result.tool_calls
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex}",
                 "object": "chat.completion",
@@ -1632,7 +1637,7 @@ def create_app(
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": result.content},
+                        "message": message,
                         "finish_reason": result.finish_reason,
                     }
                 ],
@@ -1673,15 +1678,20 @@ def create_app(
     return app
 
 
-def _is_degenerate_completion(content: str, finish_reason: str | None) -> bool:
-    return not content.strip() or finish_reason != "stop"
+def _completion_is_healthy(
+    saw_content: bool, saw_tool_calls: bool, finish_reason: str | None
+) -> bool:
+    return (saw_content and finish_reason == "stop") or (
+        saw_tool_calls and finish_reason == "tool_calls"
+    )
 
 
 def _is_healthy_probe_completion(result: BackendResponse) -> bool:
+    saw_content = bool(result.content and result.content.strip())
     if result.finish_reason == "stop":
-        return bool(result.content.strip())
+        return saw_content
     if result.finish_reason == "length":
-        return bool(result.content.strip()) or result.completion_tokens > 0
+        return saw_content or result.completion_tokens > 0
     return False
 
 
@@ -1714,6 +1724,7 @@ async def _stream_chunks(
     created = int(time.time())
     usage: dict[str, int] | None = None
     saw_content = False
+    saw_tool_calls = False
     last_finish_reason: str | None = None
 
     def _finish_activity(status: ActivityStatus) -> None:
@@ -1727,16 +1738,19 @@ async def _stream_chunks(
                 async for chunk in chunks:
                     if chunk.usage is not None:
                         usage = chunk.usage
-                    if chunk.content.strip():
+                    if chunk.content and chunk.content.strip():
                         saw_content = True
+                    if chunk.tool_calls:
+                        saw_tool_calls = True
                     if chunk.finish_reason is not None:
                         last_finish_reason = chunk.finish_reason
-                    if not chunk.content and chunk.finish_reason is None:
-                        # A usage-only accounting chunk (no content, no finish_reason) —
-                        # consumed for metrics below, not forwarded as a delta to the
-                        # external client.
+                    if not (chunk.content or chunk.tool_calls) and chunk.finish_reason is None:
+                        # Usage-only chunks update metrics without producing a client delta.
                         continue
 
+                    delta: dict[str, object] = {"role": "assistant", "content": chunk.content}
+                    if chunk.tool_calls:
+                        delta["tool_calls"] = chunk.tool_calls
                     payload = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -1745,7 +1759,7 @@ async def _stream_chunks(
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"role": "assistant", "content": chunk.content},
+                                "delta": delta,
                                 "finish_reason": chunk.finish_reason,
                             }
                         ],
@@ -1773,7 +1787,9 @@ async def _stream_chunks(
             raise
 
         stream_latency_ms = (time.perf_counter() - stream_start) * 1000
-        is_healthy_completion = saw_content and last_finish_reason == "stop"
+        is_healthy_completion = _completion_is_healthy(
+            saw_content, saw_tool_calls, last_finish_reason
+        )
         if usage is not None:
             metrics_registry.record_token_usage(
                 backend_id, usage["prompt_tokens"], usage["completion_tokens"], datetime.now(UTC)

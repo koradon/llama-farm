@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from llm_home_lab.api.models import ChatCompletionRequest
 
@@ -29,17 +29,19 @@ class BackendResponseError(BackendError):
 @dataclass
 class BackendResponse:
     model: str
-    content: str
+    content: str | None
     finish_reason: str
     prompt_tokens: int
     completion_tokens: int
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass
 class BackendChunk:
-    content: str
+    content: str | None
     finish_reason: str | None
     usage: dict[str, int] | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass

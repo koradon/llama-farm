@@ -534,3 +534,96 @@ async def test_lmstudio_payload_omits_unset_generation_parameters():
         "stream",
         "stream_options",
     }
+
+
+async def test_lmstudio_omits_explicit_null_tool_fields():
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": None,
+            "tool_choice": None,
+            "parallel_tool_calls": None,
+        }
+    )
+
+    payload = await _lmstudio_payload_for(request)
+
+    assert {"tools", "tool_choice", "parallel_tool_calls"}.isdisjoint(payload)
+
+
+async def test_lmstudio_tool_call_delta_placeholders_do_not_clobber_metadata():
+    sse_lines = [
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "lookup", "arguments": "{"},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": None,
+                                    "type": None,
+                                    "function": {"name": None, "arguments": '"q":1}'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [{"index": 0, "id": "", "type": "", "function": None}]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        json.dumps({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 4}}),
+    ]
+
+    def handler(_http_request):
+        return _sse_response(*sse_lines)
+
+    backend = LMStudioBackend(
+        base_url="http://lmstudio.local:1234",
+        timeout=5.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await backend.complete(_request())
+
+    assert result.content is None
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": '{"q":1}'},
+        }
+    ]
