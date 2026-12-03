@@ -68,8 +68,10 @@ shape, per the backend adapter's error classification.
 - An assistant message can include `tool_calls`. Each call has an ID, type `function`, a
   function name, and an arguments string. Assistant messages with calls may omit `content` or
   send `null`. A `tool` message carries `content`, a nonblank `tool_call_id`, and an
-  optional `name`. Both roles accept text as a string or as OpenAI text parts in these
-  messages. Invalid tool messages receive HTTP 400 before dispatch.
+  optional `name`. `system`, `user`, `assistant` (with or without `tool_calls`), and `tool`
+  messages accept text as a string or as a non-empty array of OpenAI `type: "text"` parts,
+  forwarded to the backend as supplied. Non-text content parts (such as images or audio) and
+  invalid tool messages receive HTTP 400 before dispatch.
 - The client executes tools and supplies their results as messages. The gateway forwards
   arguments and results as supplied, including whitespace within strings.
 - Streaming responses relay `delta.tool_calls` fragments in backend order with their indices

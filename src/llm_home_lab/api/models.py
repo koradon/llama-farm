@@ -21,6 +21,12 @@ GENERATION_FIELDS = (
     "reasoning_effort",
 )
 
+TOOL_FIELDS = (
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+)
+
 
 class Message(BaseModel):
     role: str
@@ -68,6 +74,12 @@ class TextPart(BaseModel):
 TextContent = str | Annotated[list[TextPart], Field(min_length=1)]
 
 
+class TextPartsMessage(BaseModel):
+    role: Literal["system", "user"]
+    content: Annotated[list[TextPart], Field(min_length=1)]
+    name: str | None = None
+
+
 class AssistantToolMessage(BaseModel):
     role: Literal["assistant"]
     content: TextContent | None = None
@@ -90,10 +102,20 @@ class ToolResultMessage(BaseModel):
 
 def _message_kind(message: Any) -> str | None:
     if isinstance(message, dict):
-        if "tool_calls" in message:
-            return None if "tool_call_id" in message else "assistant_tool"
-        if message.get("role") == "tool" or "tool_call_id" in message:
+        has_tool_calls = "tool_calls" in message
+        has_tool_call_id = "tool_call_id" in message
+        if has_tool_calls and has_tool_call_id:
+            return None
+        if has_tool_calls:
+            return "assistant_tool"
+        if has_tool_call_id or message.get("role") == "tool":
             return "tool_result"
+        if message.get("role") == "assistant":
+            return "assistant_tool"
+        if isinstance(message.get("content"), list):
+            return "text_parts"
+    if isinstance(message, TextPartsMessage):
+        return "text_parts"
     if isinstance(message, AssistantToolMessage):
         return "assistant_tool"
     if isinstance(message, ToolResultMessage):
@@ -103,6 +125,7 @@ def _message_kind(message: Any) -> str | None:
 
 ChatMessage = Annotated[
     Annotated[Message, Tag("text")]
+    | Annotated[TextPartsMessage, Tag("text_parts")]
     | Annotated[AssistantToolMessage, Tag("assistant_tool")]
     | Annotated[ToolResultMessage, Tag("tool_result")],
     Discriminator(_message_kind),
@@ -143,8 +166,10 @@ class ChatCompletionRequest(BaseModel):
         return {name for name in GENERATION_FIELDS if getattr(self, name) is None}
 
     def backend_payload(self, exclude: set[str]) -> dict[str, object]:
+        unset_tool_fields = {name for name in TOOL_FIELDS if getattr(self, name) is None}
         fields = self.model_dump(
-            exclude=exclude | self.unset_generation_fields(), exclude_unset=True
+            exclude=exclude | self.unset_generation_fields() | unset_tool_fields,
+            exclude_unset=True,
         )
         # Preserve the original field order and the two historically nullable defaults.
         return {

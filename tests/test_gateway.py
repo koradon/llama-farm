@@ -401,13 +401,63 @@ def test_llamaserver_tool_call_round_trip(stream, swap_mode):
         {"role": "tool", "content": None, "tool_call_id": "call_earlier"},
         {"role": "tool", "content": [{"type": "text"}], "tool_call_id": "call_earlier"},
         {"role": "user", "content": "value", "tool_call_id": "call_earlier"},
+        {"role": "assistant", "content": None},
         {"role": "assistant", "content": None, "tool_calls": []},
+        {"role": "assistant", "content": "value", "tool_call_id": "call_earlier"},
         {"role": "assistant", "tool_calls": [PRIOR_TOOL_CALL | {"function": {"name": "lookup"}}]},
         {"role": "user", "content": "value", "tool_calls": [PRIOR_TOOL_CALL]},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "value"}],
+            "tool_calls": [PRIOR_TOOL_CALL],
+        },
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "rules"}],
+            "tool_call_id": "call_earlier",
+        },
+        {"role": "user", "content": []},
+        {"role": "system", "content": []},
+        {"role": "assistant", "content": []},
+        {"role": "unknown", "content": [{"type": "text", "text": "value"}]},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}],
+        },
+        {
+            "role": "system",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+            "tool_calls": [PRIOR_TOOL_CALL],
+        },
+        {
+            "role": "tool",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+            "tool_call_id": "call_earlier",
+        },
     ],
 )
 def test_malformed_tool_messages_are_rejected(message):
-    client = TestClient(_app_for(FakeBackend()), headers=AUTH_HEADERS)
+    backend = CapturingBackend()
+    client = TestClient(_app_for(backend), headers=AUTH_HEADERS)
 
     response = client.post(
         "/v1/chat/completions", json={"model": "test-model", "messages": [message]}
@@ -415,6 +465,75 @@ def test_malformed_tool_messages_are_rejected(message):
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_request"
+    assert backend.requests == []
+
+
+def test_text_parts_are_forwarded_for_chat_and_tool_roles():
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": "Be concise."}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "First block"},
+                {"type": "text", "text": "Second block"},
+            ],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Plain reply"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Calling lookup"}],
+            "tool_calls": [PRIOR_TOOL_CALL],
+        },
+        {
+            "role": "tool",
+            "content": [{"type": "text", "text": "lookup result"}],
+            "tool_call_id": "call_earlier",
+        },
+    ]
+    captured = []
+
+    def handler(http_request):
+        if http_request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        assert http_request.url.path == "/v1/chat/completions"
+        captured.append(json.loads(http_request.content))
+        sse = (
+            'data: {"choices": [{"delta": {"content": "Done"}, "finish_reason": "stop"}]}\n\n'
+            'data: {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse)
+
+    backend = LlamaCPPServerBackend(
+        base_url="http://fake-backend",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    )
+    backend.backend_id = "fake-backend"
+    client = TestClient(_app_for(backend), headers=AUTH_HEADERS)
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": messages,
+            "tools": None,
+            "tool_choice": None,
+            "parallel_tool_calls": None,
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured == [
+        {
+            "model": "test-model",
+            "messages": messages,
+            "session_id": None,
+            "task_type": None,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    ]
 
 
 def test_tool_schemas_and_history_count_toward_context_window():
@@ -429,9 +548,14 @@ def test_tool_schemas_and_history_count_toward_context_window():
         "/v1/chat/completions",
         json=baseline | {"messages": [{"role": "assistant", "tool_calls": [call]}]},
     )
+    large_text_parts = client.post(
+        "/v1/chat/completions",
+        json=baseline
+        | {"messages": [{"role": "user", "content": [{"type": "text", "text": "word " * 100}]}]},
+    )
 
     assert plain.status_code == 200
-    for rejected in (large_schema, large_history):
+    for rejected in (large_schema, large_history, large_text_parts):
         assert rejected.status_code == 503
         assert "context window" in rejected.json()["error"]["message"]
 

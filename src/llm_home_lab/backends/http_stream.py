@@ -32,7 +32,12 @@ async def collect_completion(
             for delta in chunk.tool_calls or ():
                 index = delta["index"]
                 call = tool_calls.setdefault(index, {})
-                call.update({key: value for key, value in delta.items() if key != "index"})
+                for key, value in delta.items():
+                    if key in ("index", "function") or value is None:
+                        continue
+                    if value == "" and call.get(key):
+                        continue
+                    call[key] = value
                 if function := delta.get("function"):
                     parts = tool_function_parts.setdefault(index, {})
                     for field, fragment in function.items():

@@ -91,6 +91,18 @@ Feature: OpenAI-compatible chat completions gateway
     And the response body matches the OpenAI error envelope shape
     And no request is forwarded to any backend
 
+  Scenario: OpenAI text-part arrays are forwarded for chat and tool roles
+    Given a fake llama-server backend
+    When the client posts "system", "user", "assistant", and "tool" messages with text-part arrays
+    Then the response has HTTP status 200
+    And the backend receives each text-part array as supplied
+
+  Scenario: Non-text content parts are rejected
+    When the client posts a message with an image or audio content part
+    Then the response has HTTP status 400
+    And the response body matches the OpenAI error envelope shape
+    And no request is forwarded to any backend
+
   Scenario: A text-only request retains the existing wire format
     Given a fake llama-server backend
     When the client posts a text request with generation controls omitted
