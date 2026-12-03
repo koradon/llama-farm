@@ -1,6 +1,9 @@
 import json
 import logging
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -8,6 +11,7 @@ from llm_home_lab.api.models import ChatCompletionRequest
 from llm_home_lab.backends.base import (
     BackendChunk,
     BackendConnectionError,
+    BackendError,
     BackendHealth,
     BackendResponse,
     BackendResponseError,
@@ -20,6 +24,19 @@ from llm_home_lab.registry.models import SwapMode
 logger = logging.getLogger(__name__)
 
 _SERVABLE_ROUTER_STATES = frozenset({"loaded", "sleeping"})
+MODEL_PIN_FIELDS = ("weights", "tokenizer", "chat_template", "launch_config")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+@dataclass(frozen=True)
+class RouterAttestation:
+    max_resident_models: int
+    build: str
+    model_pins: dict[str, dict[str, str | None]]
+
+
+class ModelNotResidentError(BackendError):
+    """The router cannot serve a control request without loading the model."""
 
 
 class LlamaCPPServerBackend:
@@ -65,6 +82,14 @@ class LlamaCPPServerBackend:
     async def list_model_states(
         self, *, raise_on_timeout: bool = False
     ) -> list[RouterModelState] | None:
+        entries = await self._router_model_entries(raise_on_timeout=raise_on_timeout)
+        if entries is None:
+            return None
+        return [
+            parsed for entry in entries if (parsed := _parse_router_model_state(entry)) is not None
+        ]
+
+    async def _router_model_entries(self, *, raise_on_timeout: bool = False) -> list[Any] | None:
         # llama-server router mode exposes live catalog and load states on GET /models.
         try:
             response = await self._client.get("/models", timeout=self.health_timeout)
@@ -89,12 +114,137 @@ class LlamaCPPServerBackend:
         if not isinstance(data, list):
             return None
 
-        states: list[RouterModelState] = []
-        for entry in data:
-            parsed = _parse_router_model_state(entry)
-            if parsed is not None:
-                states.append(parsed)
-        return states
+        return data
+
+    async def attest_router(
+        self, aliases: set[str], check_lease: Callable[[], None]
+    ) -> RouterAttestation:
+        props = await self._read_control("GET", "/props")
+        check_lease()
+        build, maximum = props.get("build_info"), props.get("max_instances")
+        if (
+            props.get("role") != "router"
+            or type(maximum) is not int
+            or maximum < 0
+            or not isinstance(build, str)
+            or re.fullmatch(r"b[0-9]+-[0-9a-f]{7,64}", build) is None
+        ):
+            raise BackendError("llama-server router build or resident model limit unavailable")
+
+        entries = await self._router_model_entries(raise_on_timeout=True)
+        check_lease()
+        if entries is None:
+            raise BackendError("llama-server model inventory unavailable")
+
+        pins_by_model: dict[str, dict[str, str | None]] = {}
+        for entry in entries:
+            state = _parse_router_model_state(entry)
+            if state is None or state.id not in aliases:
+                continue
+            if state.id in pins_by_model:
+                raise BackendError("llama-server returned duplicate model identities")
+            pins = _observed_model_pins(entry)
+            if state.state == "loaded" and not state.failed:
+                try:
+                    child = await self._read_control(
+                        "GET", "/props", params={"model": state.id, "autoload": "false"}
+                    )
+                except BackendError:
+                    # The child can disappear at any time. Missing evidence remains missing.
+                    child = {}
+                check_lease()
+                if child.get("model_alias") == state.id:
+                    for key, observed in _observed_model_pins(child).items():
+                        if observed is None:
+                            continue
+                        if pins[key] is not None and pins[key] != observed:
+                            raise BackendError("llama-server returned conflicting model pins")
+                        pins[key] = observed
+            pins_by_model[state.id] = pins
+        return RouterAttestation(maximum, build, pins_by_model)
+
+    async def count_input_tokens(
+        self, request: ChatCompletionRequest, check_lease: Callable[[], None]
+    ) -> int:
+        states = await self.list_model_states(raise_on_timeout=True)
+        check_lease()
+        if states is None:
+            raise BackendError("llama-server model inventory unavailable")
+        matches = [state for state in states if state.id == request.model]
+        if len(matches) != 1 or matches[0].state != "loaded" or matches[0].failed:
+            raise ModelNotResidentError("requested model is not resident on the leased router")
+
+        params = {"autoload": "false"}
+        # A child can enter sleep before the router inventory reflects it.
+        props = await self._read_control("GET", "/props", params=params | {"model": request.model})
+        check_lease()
+        if props.get("model_alias") != request.model:
+            raise BackendError("llama-server returned a different model identity")
+        if props.get("is_sleeping") is True:
+            raise ModelNotResidentError("requested model is sleeping on the leased router")
+
+        rendered = await self._read_control(
+            "POST", "/apply-template", params=params, payload=_to_llamaserver_payload(request)
+        )
+        check_lease()
+        prompt = rendered.get("prompt")
+        if not isinstance(prompt, str):
+            raise BackendError("llama-server did not return a rendered text prompt")
+
+        tokenized = await self._read_control(
+            "POST",
+            "/tokenize",
+            params=params,
+            payload={
+                "model": request.model,
+                "content": prompt,
+                "add_special": True,
+                "parse_special": True,
+            },
+        )
+        check_lease()
+        tokens = tokenized.get("tokens")
+        if (
+            not isinstance(tokens, list)
+            or not tokens
+            or any(type(token) is not int for token in tokens)
+        ):
+            raise BackendError("llama-server did not return prompt token IDs")
+        return len(tokens)
+
+    async def _read_control(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            response = await self._client.request(
+                method, path, params=params, json=payload, timeout=self.health_timeout
+            )
+        except httpx.TimeoutException:
+            raise BackendTimeoutError("llama-server control request timed out") from None
+        except httpx.RequestError:
+            raise BackendError("llama-server control request failed") from None
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not response.is_success:
+            # A router may lose residency after the inventory check. Never retry with autoload.
+            error = data.get("error") if isinstance(data, dict) else None
+            if (
+                response.status_code == 400
+                and isinstance(error, dict)
+                and error.get("message") == "model is not loaded"
+            ):
+                raise ModelNotResidentError("requested model is not resident on the leased router")
+            raise BackendError("llama-server refused the control request")
+        if not isinstance(data, dict):
+            raise BackendError("llama-server returned malformed control data")
+        return data
 
     async def list_models(self) -> list[str] | None:
         if self.swap_mode == "router":
@@ -198,6 +348,18 @@ class LlamaCPPServerBackend:
             "backend %s unreachable after %d attempts: %s", self.backend_id, attempts, last_error
         )
         raise BackendConnectionError(str(last_error)) from last_error
+
+
+def _observed_model_pins(entry: dict[str, Any]) -> dict[str, str | None]:
+    reported = entry.get("pins")
+    if not isinstance(reported, dict):
+        return dict.fromkeys(MODEL_PIN_FIELDS)
+    return {
+        key: value
+        if isinstance(value := reported.get(key), str) and _SHA256.fullmatch(value)
+        else None
+        for key in MODEL_PIN_FIELDS
+    }
 
 
 def _parse_router_model_state(entry: object) -> RouterModelState | None:

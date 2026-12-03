@@ -11,9 +11,10 @@ from datetime import UTC, datetime, timedelta
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.types import Receive
 
+from llm_home_lab.api.e4 import E4_ALIASES, gateway_build, runtime_body
 from llm_home_lab.api.lifetime import RequestLifetimeMiddleware, SlotStream, SlotStreamingResponse
 from llm_home_lab.api.models import ChatCompletionRequest, Message
 from llm_home_lab.backends.base import (
@@ -26,6 +27,7 @@ from llm_home_lab.backends.base import (
     RouterModelState,
 )
 from llm_home_lab.backends.http_stream import closing_chunks
+from llm_home_lab.backends.llamaserver import LlamaCPPServerBackend, ModelNotResidentError
 from llm_home_lab.health.monitor import HealthMonitor
 from llm_home_lab.leases.book import NodeLeaseBook
 from llm_home_lab.leases.models import (
@@ -211,6 +213,7 @@ def create_app(
     completion_log = completion_log or CompletionLog()
     activity_log = activity_log or ActivityLog()
     lease_book = lease_book or NodeLeaseBook(lease_settings)
+    e4_gateway_build = gateway_build()
 
     def _lease_now() -> datetime:
         if lease_clock is None:
@@ -1041,6 +1044,71 @@ def create_app(
     async def force_release_node_lease(payload: NodeLeaseForceReleaseRequest) -> dict[str, str]:
         lease_book.force_release(payload.host_id, _lease_now())
         return {"status": "force_released"}
+
+    def _e4_leased_host(token: str) -> HostInfo:
+        try:
+            lease = lease_book.require(token, _lease_now())
+        except LeaseEndedError:
+            raise LeaseEndedError("lease has ended") from None
+        return registry.get(lease.host_id)
+
+    def _e4_target(
+        http_request: Request,
+    ) -> tuple[HostInfo, LlamaCPPServerBackend, Callable[[], None]]:
+        tokens = set(http_request.headers.getlist(LEASE_HEADER))
+        if len(tokens) > 1:
+            raise LeaseNotHeldError("conflicting lease headers")
+        token = next(iter(tokens), "")
+        host = _e4_leased_host(token)
+        if (
+            host.capabilities.backend_type != "llamaserver"
+            or host.capabilities.swap_mode != "router"
+        ):
+            raise BackendError("E4 requires a leased llama-server router")
+        backend = _backend_for(host.host_id, host.capabilities)
+        if not isinstance(backend, LlamaCPPServerBackend):
+            raise BackendError("leased backend does not support E4")
+
+        def check_lease() -> None:
+            if _e4_leased_host(token) is not host:
+                raise BackendError("leased node registration changed during the request")
+
+        return host, backend, check_lease
+
+    @app.get("/v1/e4/runtime")
+    async def e4_runtime(http_request: Request, response: Response) -> dict[str, object]:
+        host, backend, check_lease = _e4_target(http_request)
+        allowed = host.capabilities.allowed_models
+        aliases = E4_ALIASES if allowed is None else E4_ALIASES.intersection(allowed)
+        attestation = await backend.attest_router(set(aliases), check_lease)
+        response.headers["Cache-Control"] = "no-store"
+        return runtime_body(
+            host, attestation, e4_gateway_build, lease_book.settings, _router_autoload_models(host)
+        )
+
+    @app.post("/v1/e4/input-tokens", response_model=None)
+    async def e4_input_tokens(
+        http_request: Request, response: Response
+    ) -> dict[str, object] | JSONResponse:
+        host, backend, check_lease = _e4_target(http_request)
+        try:
+            payload = ChatCompletionRequest.model_validate_json(await http_request.body())
+        except ValidationError:
+            return _error_response(
+                400, "invalid chat completion payload", "invalid_request_error", "invalid_request"
+            )
+        check_lease()
+        allowed = host.capabilities.allowed_models
+        if payload.model not in E4_ALIASES or (
+            allowed is not None and payload.model not in allowed
+        ):
+            raise ModelNotAvailableError("requested model is not enabled for E4 on the leased node")
+        try:
+            count = await backend.count_input_tokens(payload, check_lease)
+        except ModelNotResidentError as exc:
+            return _error_response(409, str(exc), "invalid_request_error", "model_not_resident")
+        response.headers["Cache-Control"] = "no-store"
+        return {"host_id": host.host_id, "model": payload.model, "input_tokens": count}
 
     @app.get("/v1/nodes")
     async def list_nodes() -> dict[str, list[dict[str, object]]]:

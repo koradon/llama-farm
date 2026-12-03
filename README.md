@@ -418,6 +418,9 @@ it runs; register more hosts if you need to run many long generations at once.
   `llm-ask`) so operators can tell workers apart.
 - `POST /v1/node-leases`, `POST /v1/node-leases/heartbeat`, `DELETE /v1/node-leases`,
   `POST /v1/node-leases/force-release` — reserve a node for a real-LLM check. See below.
+- `GET /v1/e4/runtime`, `POST /v1/e4/input-tokens` — read-only runtime attestation and rendered
+  prompt token counts on a leased `llama-server` router. See
+  [the node test lease spec](docs/specs/20261025-node-test-lease.md#e4-runtime-attestation-and-input-token-counts).
 - `GET /health/live`, `GET /health/ready` — liveness/readiness (no auth required).
 
 ## Reserving a node for a real-LLM check
