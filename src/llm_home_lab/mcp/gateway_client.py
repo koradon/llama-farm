@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import httpx
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+MAX_CAPACITY_WORKERS = 8
 
 
 def gateway_base_url(env: Mapping[str, str] | None = None) -> str:
@@ -173,9 +175,15 @@ def fleet_status_json(client: GatewayClient) -> str:
                     if isinstance(row, dict) and row.get("id"):
                         models.add(str(row["id"]))
 
+    ordered_models = sorted(models)
+    if ordered_models:
+        with ThreadPoolExecutor(max_workers=min(MAX_CAPACITY_WORKERS, len(ordered_models))) as pool:
+            capacities = list(pool.map(client.capacity, ordered_models))
+    else:
+        capacities = []
     capacity_by_model = {
-        model: client.capacity(model).get("total_max_concurrent_requests", 0)
-        for model in sorted(models)
+        model: capacity.get("total_max_concurrent_requests", 0)
+        for model, capacity in zip(ordered_models, capacities, strict=True)
     }
     summary = compact_fleet_status(
         {

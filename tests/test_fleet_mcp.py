@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import UTC, datetime
 
 import httpx
@@ -10,7 +11,7 @@ from registry_test_helpers import inert_external_load_probe, new_registry_db_pat
 from llm_home_lab.api.app import create_app
 from llm_home_lab.backends.base import BackendHealth, BackendResponse
 from llm_home_lab.health.monitor import HealthMonitor
-from llm_home_lab.mcp.gateway_client import GatewayClient, compact_fleet_status
+from llm_home_lab.mcp.gateway_client import GatewayClient, compact_fleet_status, fleet_status_json
 from llm_home_lab.mcp.server import _call_tool, _list_tools
 from llm_home_lab.observability.alerts import AlertEvaluator
 from llm_home_lab.observability.metrics import MetricsRegistry
@@ -245,3 +246,26 @@ def test_compact_fleet_status_does_not_guess_loaded_model_for_unprobed_router_ho
 
     assert summary["nodes"][0]["loaded_models"] == []
     assert summary["nodes"][0]["model_states"] == {}
+
+
+def test_fleet_status_fetches_per_model_capacity_concurrently():
+    models = ["a", "b", "c"]
+    barrier = threading.Barrier(len(models), timeout=5)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/nodes":
+            return httpx.Response(
+                200, json={"nodes": [{"host_id": "mini-1", "allowed_models": models}]}
+            )
+        if request.url.path == "/v1/alerts":
+            return httpx.Response(200, json={"alerts": []})
+        barrier.wait()
+        return httpx.Response(
+            200, json={"total_max_concurrent_requests": ord(request.url.params["model"])}
+        )
+
+    http = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test")
+    with GatewayClient(client=http) as client:
+        summary = json.loads(fleet_status_json(client))
+
+    assert summary["capacity_by_model"] == {"a": 97, "b": 98, "c": 99}
