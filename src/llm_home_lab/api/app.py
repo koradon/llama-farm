@@ -1047,7 +1047,10 @@ def create_app(
     def _e4_target(
         http_request: Request,
     ) -> tuple[HostInfo, LlamaCPPServerBackend, Callable[[], None]]:
-        token = http_request.headers.get(LEASE_HEADER, "")
+        tokens = set(http_request.headers.getlist(LEASE_HEADER))
+        if len(tokens) > 1:
+            raise LeaseNotHeldError("conflicting lease headers")
+        token = next(iter(tokens), "")
         host = _e4_leased_host(token)
         if (
             host.capabilities.backend_type != "llamaserver"

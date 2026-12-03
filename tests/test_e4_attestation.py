@@ -11,6 +11,7 @@ from llm_home_lab.backends.llamaserver import LlamaCPPServerBackend
 from llm_home_lab.health.monitor import HealthMonitor
 from llm_home_lab.leases.book import NodeLeaseBook
 from llm_home_lab.leases.models import LEASE_HEADER_NAME, LeaseSettings, ReservableHost
+from llm_home_lab.leases.path import rewrite_lease_path
 from llm_home_lab.observability.alerts import AlertEvaluator
 from llm_home_lab.observability.metrics import MetricsRegistry
 from llm_home_lab.registry.registry import HostRegistry
@@ -54,6 +55,11 @@ class FakeRouter:
         self.refuse: str | None = None
         self.child_sleeping = False
         self.evict_on_tokenize = False
+        self.model_pins: dict[str, object] = {
+            "weights": "a" * 64,
+            "launch_config": "/private/config",
+        }
+        self.child_props_extra: dict[str, object] = {"pins": {"chat_template": "b" * 64}}
 
     def send(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -71,7 +77,7 @@ class FakeRouter:
                             "id": alias,
                             "path": "/private/model.gguf",
                             "status": {"value": self.state if alias == self.loaded else "unloaded"},
-                            "pins": {"weights": "a" * 64, "launch_config": "/private/config"},
+                            "pins": self.model_pins,
                         }
                         for alias in ROUTES.values()
                     ]
@@ -86,9 +92,9 @@ class FakeRouter:
                 json={
                     "model_alias": self.loaded,
                     "is_sleeping": self.child_sleeping,
-                    "chat_template_sha256": "b" * 64,
                     "chat_template": "private template bytes",
-                },
+                }
+                | self.child_props_extra,
             )
         assert query == {"autoload": "false"}
         body = json.loads(request.content)
@@ -335,3 +341,65 @@ def test_conflicting_path_and_header_do_not_select_another_node(gateway):
 
     assert result.status_code == 404
     assert fake.requests == []
+
+
+def test_runtime_ignores_flat_sha256_pin_aliases(gateway):
+    client, fake, token = gateway
+    fake.child_props_extra = {"chat_template_sha256": "b" * 64}
+
+    result = client.get(f"/lease/{token}{RUNTIME}")
+
+    assert result.status_code == 200
+    assert result.json()["models"]["e4b"]["pins"]["chat_template"] is None
+
+
+@pytest.mark.parametrize(
+    "model_pins",
+    [
+        {"weights": "a" * 64},
+        {
+            "weights": "a" * 64,
+            "tokenizer": "c" * 64,
+            "chat_template": "d" * 64,
+            "launch_config": "e" * 64,
+        },
+    ],
+)
+def test_runtime_rejects_conflicting_pins_between_models_and_props(gateway, model_pins):
+    client, fake, token = gateway
+    fake.model_pins = model_pins
+    fake.child_props_extra = {"pins": {"weights": "f" * 64}}
+
+    result = client.get(f"/lease/{token}{RUNTIME}")
+
+    assert result.status_code == 503
+    assert result.json()["error"]["code"] == "backend_unavailable"
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", RUNTIME), ("POST", COUNT)])
+def test_duplicate_conflicting_lease_headers_are_rejected_on_e4_routes(gateway, method, path):
+    client, fake, token = gateway
+    headers = [(LEASE_HEADER_NAME, token), (LEASE_HEADER_NAME, "other-token")]
+    kwargs = {"json": PAYLOAD} if method == "POST" else {}
+
+    prefixed = client.request(method, f"/lease/{token}{path}", headers=headers, **kwargs)
+    unprefixed = client.request(method, path, headers=headers, **kwargs)
+
+    assert prefixed.status_code == 404
+    assert unprefixed.status_code == 403
+    assert unprefixed.json()["error"]["code"] == "lease_not_held"
+    assert token not in unprefixed.text
+    assert fake.requests == []
+
+
+def test_rewrite_lease_path_ignores_truncated_header_tuple():
+    scope: dict[str, object] = {
+        "method": "GET",
+        "path": f"/lease/tok-a{RUNTIME}",
+        "headers": [(b"x-llm-node-lease",)],
+    }
+
+    rewrite_lease_path(scope)
+
+    assert scope["path"] == RUNTIME
+    assert (b"x-llm-node-lease", b"tok-a") in scope["headers"]

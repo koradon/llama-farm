@@ -116,9 +116,12 @@ are present, their tokens must match. API-key authorization uses the unprefixed 
   corresponding configured routes. Each record includes `identity`, `alias`, effective
   gateway `context` and `slots`, a `slot_class` of `<slots>x<context>`, gateway
   `autoload` eligibility, and `pins`. The `weights`, `tokenizer`, `chat_template` and
-  `launch_config` pins carry SHA-256 digests reported by the model inventory or matching
-  resident model's properties. Each unavailable digest is JSON `null`. Stock llama-server
-  metadata can omit these digests. E4 preflight requires all four.
+  `launch_config` pins carry node-supplied SHA-256 digests from the nested `pins` object
+  in the model inventory or the matching resident model's properties; conflicting digests
+  across those responses are rejected with `503`. The gateway reports only node-supplied
+  digests, leaving unavailable digests as JSON `null`. Stock llama-server metadata can
+  omit these digests, and the lab obtains missing digests from a separate read-only
+  source.
 - `POST /v1/e4/input-tokens` accepts the E4 text chat-completion payload. It renders with
   the model's installed chat template and tokenizes the full prompt using the completion
   path's special-token settings. It returns `host_id`, `model` and integer `input_tokens`.

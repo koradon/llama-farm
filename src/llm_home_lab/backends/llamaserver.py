@@ -144,7 +144,7 @@ class LlamaCPPServerBackend:
             if state.id in pins_by_model:
                 raise BackendError("llama-server returned duplicate model identities")
             pins = _observed_model_pins(entry)
-            if state.state == "loaded" and not state.failed and None in pins.values():
+            if state.state == "loaded" and not state.failed:
                 try:
                     child = await self._read_control(
                         "GET", "/props", params={"model": state.id, "autoload": "false"}
@@ -154,10 +154,12 @@ class LlamaCPPServerBackend:
                     child = {}
                 check_lease()
                 if child.get("model_alias") == state.id:
-                    child_pins = _observed_model_pins(child)
-                    for key, observed in child_pins.items():
-                        if observed is not None:
-                            pins[key] = observed if pins[key] in (None, observed) else None
+                    for key, observed in _observed_model_pins(child).items():
+                        if observed is None:
+                            continue
+                        if pins[key] is not None and pins[key] != observed:
+                            raise BackendError("llama-server returned conflicting model pins")
+                        pins[key] = observed
             pins_by_model[state.id] = pins
         return RouterAttestation(maximum, build, pins_by_model)
 
@@ -370,16 +372,13 @@ class LlamaCPPServerBackend:
 def _observed_model_pins(entry: dict[str, Any]) -> dict[str, str | None]:
     reported = entry.get("pins")
     if not isinstance(reported, dict):
-        reported = {}
-    pins: dict[str, str | None] = {}
-    for key in MODEL_PIN_FIELDS:
-        digests = {
-            value
-            for value in (reported.get(key), entry.get(f"{key}_sha256"))
-            if isinstance(value, str) and _SHA256.fullmatch(value)
-        }
-        pins[key] = digests.pop() if len(digests) == 1 else None
-    return pins
+        return dict.fromkeys(MODEL_PIN_FIELDS)
+    return {
+        key: value
+        if isinstance(value := reported.get(key), str) and _SHA256.fullmatch(value)
+        else None
+        for key in MODEL_PIN_FIELDS
+    }
 
 
 def _parse_router_model_state(entry: object) -> RouterModelState | None:

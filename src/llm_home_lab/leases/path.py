@@ -33,17 +33,21 @@ def rewrite_lease_path(scope: dict[str, object]) -> None:
     if not isinstance(raw_headers, list):
         return
     encoded_token = token.encode("utf-8")
+    has_lease_header = False
     for item in raw_headers:
         if (
             isinstance(item, tuple)
-            and len(item) >= 1
+            and len(item) >= 2
             and isinstance(item[0], bytes)
             and item[0].lower() == _LEASE_HEADER
         ):
-            if route in _E4_PATHS and item[1] != encoded_token:
-                return
-            break
-    else:
+            has_lease_header = True
+            if route in _E4_PATHS:
+                if item[1] != encoded_token:
+                    return
+            else:
+                break
+    if not has_lease_header:
         raw_headers.append((_LEASE_HEADER, encoded_token))
     scope["path"] = rest
     scope["raw_path"] = rest.encode("utf-8")
