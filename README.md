@@ -87,8 +87,9 @@ orchestrator won't just load it for you.
 
 ### Generation parameters
 
-Besides `model` and `messages`, the request accepts the optional generation parameters below. The
-gateway forwards supplied values to the indicated backends and omits unset fields.
+Besides `model`, `messages`, and the function tool-calling fields below, the request accepts these
+optional generation parameters. The gateway forwards supplied values to the indicated backends and
+omits unset fields.
 
 | Field | Type | Notes |
 | --- | --- | --- |
@@ -101,14 +102,23 @@ gateway forwards supplied values to the indicated backends and omits unset field
 | `response_format` | object | e.g. `{"type": "json_object"}` or a `json_schema` format. |
 | `reasoning_effort` | non-empty string | llama-server nodes only, e.g. `"off"` or `"no_think"`. Never sent to LM Studio nodes. |
 
-Invalid values return `400 invalid_request_error`. Other fields (`stop`, `seed`, …) are still
-ignored. The response exposes the backend's `finish_reason` (`choices[0].finish_reason`, or on the
-final streamed delta), so a generation cut off by `max_tokens` shows `"length"`.
+Invalid values return `400 invalid_request_error`. Other unrecognized fields (`stop`, `seed`, …)
+are still ignored. The response exposes the backend's `finish_reason` (`choices[0].finish_reason`,
+or on the final streamed delta), so a generation cut off by `max_tokens` shows `"length"`.
 
 > **Deploying this change:** clients that already send `temperature`/`max_tokens` (facts-service
 > sends `0.2` and `8000`) had them silently ignored before; they take effect the moment the
 > orchestrator is restarted with this version. Deploy such a client's own parameter change first,
 > or restart both together. See [ADR-0012](docs/adr/0012-forward-generation-parameters-to-backends.md).
+
+### Function tool calling
+
+`POST /v1/chat/completions` passes through OpenAI function tool calling (`tools`, `tool_choice`,
+`parallel_tool_calls`, assistant `tool_calls`, `tool` result messages, and OpenAI `type: "text"`
+content part arrays) for both streaming and non-streaming requests across `llama-server` and LM
+Studio nodes. See the [function tool calling contract](docs/specs/20260711-openai-compatible-api-gateway.md#function-tool-calling)
+for validation and wire details, and the [llama-server node runbook](docs/runbooks/llamaserver-node-tool-calling.md)
+for `--jinja` and chat-template requirements.
 
 ## Adding more model hosts
 

@@ -65,13 +65,18 @@ budget continue even when their total duration exceeds that budget.
 
 ## Behavior
 
+**Function tool calling**: the adapter forwards function tool requests, relays streaming
+tool-call fragments, and assembles them by index for callers of `complete()`. See the
+[API contract](20260711-openai-compatible-api-gateway.md#function-tool-calling).
+
 **Successful completion**: adapter opens a streaming request to LM Studio's
-`/v1/chat/completions`, accumulates the SSE chunks into content/finish-reason/usage, and returns
-a `BackendResponse`.
+`/v1/chat/completions`, accumulates the SSE chunks into content/tool_calls/finish-reason/usage,
+and returns a `BackendResponse`.
 
 **Successful streaming**: adapter opens a streaming HTTP request to LM Studio, parses each SSE
-chunk from LM Studio's response, and yields a `BackendChunk` per chunk (including a `usage` field
-when the backend supplies one), terminating when LM Studio sends its own `[DONE]` marker.
+chunk from LM Studio's response, and yields a `BackendChunk` per chunk (including `tool_calls`
+and `usage` fields when the backend supplies them), terminating when LM Studio sends its own
+`[DONE]` marker.
 
 **Timeout**: if a connect, pool, write or individual streaming read exceeds its bound, raise
 `BackendTimeoutError` immediately — no retry, regardless of whether any chunks were already
