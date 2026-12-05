@@ -20,3 +20,4 @@
 | [0016-llamaserver-router-mode-awareness.md](0016-llamaserver-router-mode-awareness.md) | Router-mode awareness and per-(node, model) health for llama-server nodes | accepted |
 | [0017-proactive-half-open-model-health-recovery.md](0017-proactive-half-open-model-health-recovery.md) | Proactive half-open per-(node, model) health recovery without traffic | accepted |
 | [0018-per-model-observability-and-tui-breakdown.md](0018-per-model-observability-and-tui-breakdown.md) | Per-model observability and TUI breakdown under node status | accepted |
+| [0019-request-errors-and-autoload-servability.md](0019-request-errors-and-autoload-servability.md) | Treat request-caused backend 4xx as client errors and require servability evidence before autoload routing | proposed |
