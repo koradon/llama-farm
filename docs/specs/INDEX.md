@@ -26,3 +26,4 @@
 | `20261009-generation-parameter-forwarding.md` | Generation Parameter Forwarding | accepted |
 | `20261025-node-test-lease.md` | Node test lease | accepted |
 | `20261203-fleet-view-mcp.md` | Fleet view API and MCP (v1) | accepted |
+| `20261205-request-errors-and-autoload-servability.md` | Request errors and autoload servability (v1) | draft |
